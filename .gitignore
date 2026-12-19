@@ -6,6 +6,11 @@
 !/trainingAI/
 !/kho-kich-ban/
 !/multiz-source-0.3.4/
+!/open-webui/
+
+# open-webui: lịch sử git gốc được đổi tên thành .git-upstream (bỏ qua);
+# phần còn lại theo .gitignore của chính open-webui (node_modules, .svelte-kit, .env...)
+/open-webui/.git-upstream/
 
 # multiz-source: chỉ mã nguồn app và script phát hành (bỏ dist/, backup-*)
 /multiz-source-0.3.4/*
