@@ -1,0 +1,61 @@
+100_hoi_thoai_sale.docx: 100 hội thoại gốc + 20 thẻ -> 40 bản ghi {'hoi_thoai_nhanh': 20, 'the_xu_ly': 20}
+50_hoi_thoai_chuyen_sau.docx: 50 hội thoại gốc + 0 thẻ -> 25 bản ghi {'hoi_thoai_nhanh': 25}
+50_hoi_thoai_hoc_bua.docx: 50 hội thoại gốc + 0 thẻ -> 50 bản ghi {'hoi_thoai': 50}
+50_hoi_thoai_khach_phan_van.docx: 50 hội thoại gốc + 0 thẻ -> 50 bản ghi {'hoi_thoai': 50}
+New Microsoft Word Document.docx: 15 hội thoại gốc + 0 thẻ -> 15 bản ghi {'hoi_thoai': 15}
+10_mau_chao_ban_AI.docx: 10 mẫu, 14 quy tắc, 10 cặp đặc điểm -> giá trị
+
+Tổng: 180 bản ghi kịch bản; độ dài van_ban (ký tự): ngắn nhất 302, trung vị 1053, dài nhất 1897
+Theo loại: {'hoi_thoai_nhanh': 45, 'the_xu_ly': 20, 'hoi_thoai': 115}
+
+Đã che 147 chỗ số liệu (47 giá trị khác nhau):
+   11 × 10%
+   10 × 10 tỷ
+    9 × 300 triệu
+    9 × 9 tỷ
+    8 × 500 triệu
+    8 × 30 triệu
+    6 × 40 triệu
+    6 × 15 tỷ
+    5 × 2 tỷ
+    4 × 20 tỷ
+    4 × 12 tỷ
+    4 × 8 tỷ
+    4 × 50 triệu
+    4 × 6%
+    4 × 18,5 tỷ
+    3 × 3 tỷ
+    3 × 19 tỷ
+    3 × 6 tỷ
+    3 × 16–17 tỷ
+    2 × 3%
+    2 × 90m²
+    2 × 9,2 tỷ
+    2 × 17 tỷ
+    2 × 20%
+    2 × 18 tỷ
+    2 × 5 tỷ
+    2 × 0%
+    2 × 30%
+    2 × 150m²
+    2 × 900 triệu
+    1 × 10–20%
+    1 × 15,2 tỷ
+    1 × 5m²
+    1 × 83,3 triệu
+    1 × 120 triệu
+    1 × 9–10 tỷ
+    1 × 80 triệu
+    1 × 420 triệu
+    1 × 4,2%
+    1 × 360 triệu
+    1 × 20.000/m²
+    1 × 3 triệu
+    1 × 36 triệu
+    1 × 1 tỷ
+    1 × 4 tỷ
+    1 × 700 triệu
+    1 × 125m²
+
+Cảnh báo:
+  - Còn 84 chỗ viết "anh/chị" (app cấm kiểu gạch chéo) — sẽ sửa ở bước viết lại kiểu Zalo

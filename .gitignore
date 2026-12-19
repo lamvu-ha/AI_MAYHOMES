@@ -1,0 +1,25 @@
+# Chỉ đưa lên mã nguồn, tài liệu và dữ liệu training. Mọi thứ khác ở thư mục gốc bị bỏ qua.
+/*
+!/.gitignore
+!/architec.md
+!/update.md
+!/trainingAI/
+!/kho-kich-ban/
+!/multiz-source-0.3.4/
+
+# multiz-source: chỉ mã nguồn app và script phát hành (bỏ dist/, backup-*)
+/multiz-source-0.3.4/*
+!/multiz-source-0.3.4/multiz/
+!/multiz-source-0.3.4/phat-hanh.ps1
+!/multiz-source-0.3.4/cai-ban-moi.ps1
+/multiz-source-0.3.4/multiz/target/
+
+# Không bao giờ đưa lên
+__pycache__/
+*.pyc
+*.exe
+*.zip
+.env
+*.key
+*-key.txt
+~$*

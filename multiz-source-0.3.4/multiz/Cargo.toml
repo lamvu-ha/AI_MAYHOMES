@@ -1,0 +1,52 @@
+[package]
+name = "minhland-chat"
+version = "0.4.4"
+edition = "2021"
+description = "Minhland Chat - quản lý nhiều tài khoản Zalo Web trong một cửa sổ. Dựa trên MultiZ của Sudo Software (MIT)"
+authors = ["Sudo Software <https://sudo.vn>"]
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# WebSocket tới Chrome DevTools (127.0.0.1) cho trợ lý AI; không bật TLS
+tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }
+# chuẩn hóa Unicode NFC cho văn bản tiếng Việt (Database dự án)
+unicode-normalization = "0.1"
+
+[dependencies.windows]
+version = "0.58"
+features = ["Win32_Foundation", "Win32_UI_Accessibility", "Win32_System_Com", "Win32_System_Variant", "Win32_System_Ole", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"]
+
+[dependencies.windows-sys]
+version = "0.59"
+features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Graphics_Gdi",
+  "Win32_Graphics_GdiPlus",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_Threading",
+  "Win32_System_JobObjects",
+  "Win32_System_Recovery",
+  "Win32_System_RestartManager",
+  "Win32_System_RemoteDesktop",
+  "Win32_System_Registry",
+  "Win32_System_SystemInformation",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell",
+  "Win32_UI_Controls",
+  "Win32_UI_Controls_Dialogs",
+  "Win32_Networking_WinHttp",
+  "Win32_Security_Cryptography",
+]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
