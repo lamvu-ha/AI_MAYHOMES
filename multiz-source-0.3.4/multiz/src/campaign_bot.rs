@@ -150,6 +150,305 @@ pub fn reset_draft(acc: &str) {
     draft_set(acc, None);
 }
 
+/// Nhờ AI viết (chạy nền) tin cho người `c`; kết quả nằm trong DRAFTS khi xong.
+fn spawn_draft(t: &Target, conn: &Connection, cfg: &campaign::Campaign, run: &campaign::RunState, c: &crate::contacts::Contact, name: String, note: String) {
+    draft_set(&t.id, Some((c.phone.clone(), None)));
+    campaign::update_run(&t.id, |r| r.last = format!("AI đang viết tin cho {} ({})…", c.name, c.phone));
+    let (acc, conn, cfg, note, phone) = (t.id.clone(), conn.clone(), cfg.clone(), note.trim().to_string(), c.phone.clone());
+    let (variant, recent) = (run.total, run.recent.clone());
+    std::thread::spawn(move || {
+        let r = campaign::write_varied(&conn, &cfg, &name, &note, variant, &recent);
+        // chỉ nhận kết quả nếu vẫn đang chờ đúng người này
+        if draft_get(&acc).map(|(p, x)| p == phone && x.is_none()).unwrap_or(false) {
+            draft_set(&acc, Some((phone, Some(r))));
+        }
+    });
+}
+
+/// AI viết lỗi cho người `c`: lỗi phía AI (Ollama bận / quá thời gian…) không phải lỗi của số này — giữ "Mới" và thử
+/// lại sau, chỉ bỏ qua số sau AI_TRIES lần lỗi liên tiếp.
+fn draft_failed(t: &Target, c: &crate::contacts::Contact, e: &str, st: &mut AccState) {
+    draft_set(&t.id, None);
+    let n = ai_fail(&t.id, &c.phone);
+    if n < AI_TRIES {
+        campaign::set_stage(&t.id, &c.phone, Stage::New, &format!("AI chưa viết được tin (lần {n}/{AI_TRIES}), sẽ thử lại: {e}"));
+        log(&format!("Chiến dịch [{}]: AI chưa viết được tin cho {} ({}), lần {n}/{AI_TRIES} — thử lại sau 5 phút: {e}", t.name, c.name, c.phone));
+        draft_wait_set(&t.id, Duration::from_secs(300));
+    } else {
+        ai_fail_clear(&t.id, &c.phone);
+        campaign::set_stage(&t.id, &c.phone, Stage::Failed, &format!("AI không viết được tin ({AI_TRIES} lần): {e}"));
+        log(&format!("Chiến dịch [{}]: AI không viết được tin cho {} ({}) sau {AI_TRIES} lần: {e}", t.name, c.name, c.phone));
+        draft_wait_set(&t.id, Duration::from_secs(60));
+    }
+    st.next_camp_at = Some(Instant::now() + Duration::from_secs(30));
+}
+
+/// Hết số mới: dừng chiến dịch và báo.
+fn campaign_done(t: &Target, hwnd: isize) {
+    campaign::update_run(&t.id, |r| {
+        r.running = false;
+        r.last = "Đã liên hệ hết danh sách — chiến dịch dừng.".into();
+    });
+    log(&format!("Chiến dịch [{}]: đã liên hệ hết danh sách, dừng", t.name));
+    push_event(hwnd, format!("{} · chiến dịch xong", t.name), "Đã liên hệ hết các số trong danh sách.".into());
+}
+
+/// Chiến dịch (lô) chạy lần lượt: hết lô cũ mới sang lô mới — báo khi chuyển.
+fn note_batch(t: &Target, run: &campaign::RunState, pend: &[crate::contacts::Contact], c: &crate::contacts::Contact, hwnd: isize) {
+    if run.batch == c.batch {
+        return;
+    }
+    let left = pend.iter().filter(|x| x.batch == c.batch).count();
+    if !run.batch.is_empty() {
+        log(&format!("Chiến dịch [{}]: xong «{}» — chuyển sang «{}» ({left} số)", t.name, run.batch, c.batch));
+        push_event(hwnd, format!("{} · xong chiến dịch «{}»", t.name, run.batch), format!("Bắt đầu chiến dịch «{}» ({left} số).", c.batch));
+    } else {
+        log(&format!("Chiến dịch [{}]: chạy «{}» ({left} số)", t.name, c.batch));
+    }
+    let b = c.batch.clone();
+    campaign::update_run(&t.id, |r| r.batch = b);
+}
+
+/// Số lần liên tiếp không mở được WhatsApp cho (tài khoản, số) — quá WA_OPEN_TRIES thì ghi "Lỗi", sang số khác.
+static WA_OPEN_FAILS: Mutex<Option<HashMap<(String, String), u32>>> = Mutex::new(None);
+/// (tài khoản, số) đã lưu vào danh bạ WhatsApp trong lần chạy này — thử lại (mở hội thoại lỗi) thì không lưu trùng.
+static WA_SAVED: Mutex<Option<std::collections::HashSet<(String, String)>>> = Mutex::new(None);
+const WA_OPEN_TRIES: u32 = 3;
+
+/// Một lượt chiến dịch "nhắn tin cho Danh sách SĐT" trên WhatsApp Web của tài khoản `t`:
+///   1. lấy số kế tiếp chưa liên hệ; tin gửi = bài mẫu cố định (thay tên) hoặc AI viết (chạy nền);
+///   2. lưu số vào danh bạ WhatsApp tên "tên + số" (WhatsApp báo số chưa dùng WhatsApp -> "Không có", sang số kế tiếp),
+///      rồi mở hội thoại bằng web.whatsapp.com/send?phone=…;
+///   3. hội thoại đã có tin của mình trong 3 ngày -> không gửi lại; không thì gửi tin rồi ảnh;
+///   4. ghi trạng thái, nghỉ ngẫu nhiên delay_min–delay_max phút (WhatsApp tối thiểu WA_DELAY_MIN) rồi sang người kế tiếp.
+/// WhatsApp không có kết bạn: không gửi lời mời, không kiểm tra lại / gửi bù như Zalo.
+pub(super) fn step_wa(cdp: &mut Cdp, t: &Target, conn: &Connection, st: &mut AccState, now: &Now, hwnd: isize) -> Result<bool, String> {
+    let run = campaign::run(&t.id);
+    if !run.running {
+        return Ok(false);
+    }
+    let cfg = campaign::Outreach::load().campaign(&t.id);
+    let day = format!("{:04}-{:02}-{:02}", now.ymd.0, now.ymd.1, now.ymd.2);
+    let (f, to) = (hhmm(&cfg.hours_from), hhmm(&cfg.hours_to));
+    let in_hours = if f <= to { now.minutes >= f && now.minutes < to } else { now.minutes >= f || now.minutes < to };
+    if !in_hours || run.today_count(&day) >= cfg.daily_limit.max(1) {
+        return Ok(false);
+    }
+    let pend = campaign::pending(&t.id);
+    let Some(c) = pend.first().cloned() else {
+        campaign_done(t, hwnd);
+        return Ok(false);
+    };
+    note_batch(t, &run, &pend, &c, hwnd);
+
+    // 1) Nội dung: bài mẫu cố định (không cần AI) hoặc AI viết sẵn trong lúc chờ tới lượt
+    let template = cfg.message_style == campaign::STYLE_TEMPLATE;
+    let msgs: Vec<String> = if template {
+        let m = campaign::wa_template_messages(&cfg.goal, &c.name);
+        if m.is_empty() {
+            campaign::update_run(&t.id, |r| {
+                r.running = false;
+                r.last = "Chưa có bài mẫu: dán nội dung vào ô \"Mục tiêu & lời giới thiệu\" rồi bấm chạy lại.".into();
+            });
+            log(&format!("Chiến dịch [{}]: kiểu \"gửi nguyên bài mẫu\" nhưng chưa có bài mẫu — dừng", t.name));
+            return Ok(false);
+        }
+        m
+    } else {
+        match draft_get(&t.id) {
+            Some((p, Some(Ok(d)))) if p == c.phone => {
+                ai_fail_clear(&t.id, &c.phone);
+                let text = campaign::unify_address_guess(&d.first_message);
+                if cfg.message_style == campaign::STYLE_CHAT { campaign::chat_parts(&text) } else { vec![text] }
+            }
+            Some((p, None)) if p == c.phone => return Ok(false),
+            Some((p, Some(Err(e)))) if p == c.phone => {
+                draft_failed(t, &c, &e, st);
+                return Ok(false);
+            }
+            _ if draft_wait(&t.id) => return Ok(false),
+            _ => {
+                spawn_draft(t, conn, &cfg, &run, &c, c.name.clone(), c.ai_note());
+                return Ok(false);
+            }
+        }
+    };
+    let msgs: Vec<String> = msgs.into_iter().filter(|m| !m.trim().is_empty()).collect();
+    if msgs.is_empty() {
+        draft_set(&t.id, None);
+        campaign::set_stage(&t.id, &c.phone, Stage::Failed, "tin chào mời trống");
+        return Ok(false);
+    }
+
+    // 2) Chỉ thao tác khi đến lượt và bạn không đang dùng tài khoản này (mở hội thoại theo số làm trang WhatsApp tải lại)
+    if st.next_camp_at.map(|x| Instant::now() < x).unwrap_or(false) || (t.active && idle_secs() < 120) || !my_turn(&t.id) {
+        return Ok(false);
+    }
+    let (lo, hi) = (cfg.delay_min.max(1) as u64 * 60, cfg.delay_max.max(cfg.delay_min).max(1) as u64 * 60);
+    let finish = |stage: Stage, detail: String, counted: bool| {
+        draft_set(&t.id, None);
+        campaign::set_stage(&t.id, &c.phone, stage, &detail);
+        let r = campaign::update_run(&t.id, |r| {
+            if r.day != day {
+                r.day = day.clone();
+                r.done_today = 0;
+            }
+            if counted {
+                r.done_today += 1;
+                r.total += 1;
+            }
+            r.last = format!("{} ({}): {} — {}", c.name, c.phone, stage.label(), detail);
+        });
+        log(&format!(
+            "Chiến dịch WhatsApp [{}]: {} ({}) — {}: {} · hôm nay {}/{}",
+            t.name,
+            c.name,
+            c.phone,
+            stage.label(),
+            detail,
+            r.done_today,
+            cfg.daily_limit
+        ));
+    };
+
+    let intl = crate::wa::intl_phone(&c.phone);
+    // 2b) Lưu vào danh bạ WhatsApp với tên "tên + số" (như tên gợi nhớ bên Zalo). Lúc nhập số WhatsApp tự báo số có
+    //     dùng WhatsApp không: không có thì bỏ qua luôn, không phải tải lại trang. Lưu lỗi thì vẫn nhắn tin.
+    let contact_name = alias_for(&c.name, "", &c.phone);
+    let saved_key = (t.id.clone(), c.phone.clone());
+    let mut contact_note = format!("đã lưu danh bạ: {contact_name}");
+    if !WA_SAVED.lock().unwrap().get_or_insert_with(std::collections::HashSet::new).contains(&saved_key) {
+        campaign::update_run(&t.id, |r| r.last = format!("Đang lưu {contact_name} vào danh bạ WhatsApp…"));
+        match crate::wa::save_contact(cdp, &contact_name, &intl)? {
+            crate::wa::ContactSave::Saved => {
+                log(&format!("Chiến dịch WhatsApp [{}]: đã lưu danh bạ \"{contact_name}\"", t.name));
+                WA_SAVED.lock().unwrap().get_or_insert_with(std::collections::HashSet::new).insert(saved_key);
+            }
+            crate::wa::ContactSave::Exists => {
+                contact_note = "số đã có trong danh bạ WhatsApp".into();
+                WA_SAVED.lock().unwrap().get_or_insert_with(std::collections::HashSet::new).insert(saved_key);
+            }
+            crate::wa::ContactSave::NotOnWhatsApp => {
+                finish(Stage::NotFound, "số này chưa dùng WhatsApp".into(), false);
+                st.next_camp_at = Some(Instant::now() + Duration::from_secs(rnd(30, 60)));
+                return Ok(true);
+            }
+            crate::wa::ContactSave::Failed(e) => {
+                log(&format!("Chiến dịch WhatsApp [{}]: chưa lưu được danh bạ cho {} ({e}) — vẫn nhắn tin", t.name, c.phone));
+                contact_note = format!("chưa lưu được danh bạ ({e})");
+            }
+        }
+        std::thread::sleep(Duration::from_millis(rnd(800, 1600)));
+    }
+    log(&format!("Chiến dịch WhatsApp [{}]: mở hội thoại với +{intl} ({})", t.name, c.name));
+    campaign::update_run(&t.id, |r| r.last = format!("Đang mở WhatsApp cho {} ({})…", c.name, c.phone));
+    let name = match crate::wa::open_phone(cdp, &intl)? {
+        crate::wa::PhoneOpen::Open(n) => {
+            if let Some(m) = WA_OPEN_FAILS.lock().unwrap().as_mut() {
+                m.remove(&(t.id.clone(), c.phone.clone()));
+            }
+            n
+        }
+        crate::wa::PhoneOpen::Invalid(why) => {
+            // không gửi gì: không tính vào giới hạn mỗi ngày, nghỉ ngắn rồi sang số kế tiếp
+            let why = if why.is_empty() { String::new() } else { format!(" ({why})") };
+            finish(Stage::NotFound, format!("số này không dùng WhatsApp{why}"), false);
+            st.next_camp_at = Some(Instant::now() + Duration::from_secs(rnd(60, 120)));
+            return Ok(true);
+        }
+        crate::wa::PhoneOpen::Timeout(why) => {
+            let n = {
+                let mut g = WA_OPEN_FAILS.lock().unwrap();
+                let n = g.get_or_insert_with(HashMap::new).entry((t.id.clone(), c.phone.clone())).or_insert(0);
+                *n += 1;
+                *n
+            };
+            if n >= WA_OPEN_TRIES {
+                if let Some(m) = WA_OPEN_FAILS.lock().unwrap().as_mut() {
+                    m.remove(&(t.id.clone(), c.phone.clone()));
+                }
+                finish(Stage::Failed, format!("không mở được hội thoại WhatsApp sau {n} lần ({why})"), false);
+            } else {
+                campaign::update_run(&t.id, |r| r.last = format!("{} ({}): chưa mở được WhatsApp ({why}) — thử lại sau 5 phút", c.name, c.phone));
+                log(&format!("Chiến dịch WhatsApp [{}]: chưa mở được hội thoại với {} ({why}), lần {n}/{WA_OPEN_TRIES} — thử lại sau 5 phút", t.name, c.phone));
+            }
+            st.next_camp_at = Some(Instant::now() + Duration::from_secs(300));
+            return Ok(true);
+        }
+    };
+
+    // 3) Chống gửi trùng: trong 3 ngày qua hội thoại đã có tin của mình -> không gửi lại
+    let shown: Vec<Msg> = serde_json::from_value(cdp.eval_json(&read_for(true, 15))?).unwrap_or_default();
+    let recent_from = campaign::unix_now().saturating_sub(3 * 86400) * 1000;
+    if shown.iter().any(|m| m.me && !m.text.trim().is_empty() && nurture::frame_ms(&m.frame).map_or(true, |ms| ms >= recent_from)) {
+        finish(Stage::Messaged, "hội thoại đã có tin nhắn của mình trong 3 ngày qua — không gửi lại".into(), false);
+        st.next_camp_at = Some(Instant::now() + Duration::from_secs(rnd(60, 120)));
+        return Ok(true);
+    }
+    // ô nhập còn chữ (bản nháp WhatsApp giữ lại cho hội thoại này): xóa trước khi gõ
+    std::thread::sleep(Duration::from_millis(rnd(1500, 3000)));
+    if cdp.eval_json(crate::wa::FOCUS_JS)?["ok"] != json!(true) {
+        finish(Stage::Failed, "không đặt được con trỏ vào ô nhập WhatsApp".into(), false);
+        st.next_camp_at = Some(Instant::now() + Duration::from_secs(300));
+        return Ok(true);
+    }
+    if cdp.eval_json(crate::wa::CHECK_JS)?["typing"] == json!(true) {
+        cdp.clear_focused()?;
+        std::thread::sleep(Duration::from_millis(400));
+        if cdp.eval_json(crate::wa::CHECK_JS)?["typing"] == json!(true) {
+            finish(Stage::Failed, "không nhắn: ô nhập đang có chữ".into(), false);
+            st.next_camp_at = Some(Instant::now() + Duration::from_secs(300));
+            return Ok(true);
+        }
+    }
+
+    // 4) Gửi tin + ảnh. Ghi trạng thái TRƯỚC khi gửi: app tắt / lỗi giữa chừng thì lần sau không gửi lại cho khách này
+    campaign::set_stage(&t.id, &c.phone, Stage::Messaged, "đang gửi tin chào mời (app dừng giữa chừng thì không gửi lại)");
+    let files: Vec<String> = cfg.images.iter().filter(|p| std::path::Path::new(p).is_file()).cloned().collect();
+    let conv_id = format!("wa{intl}");
+    let mut parts: Vec<String> = vec![format!("WhatsApp: {name}"), contact_note];
+    let mut sent_ok = false;
+    match send_messages(cdp, t, &name, &msgs, hwnd) {
+        Ok((n, None)) if n == msgs.len() => {
+            sent_ok = true;
+            let chars: usize = msgs.iter().map(|m| m.chars().count()).sum();
+            parts.push(if n > 1 { format!("đã nhắn {n} tin ({chars} ký tự)") } else { format!("đã nhắn {chars} ký tự") });
+        }
+        Ok((_, Some(i))) => {
+            queue_pending(st, t, hwnd, &conv_id, &name, i.rest, files.clone(), i.partial, String::new(), true, Some(c.phone.clone()), "Chiến dịch", i.fill_failed);
+            parts.push("tin đang chờ gửi nốt (bạn chuyển hội thoại giữa chừng hoặc ô nhập chưa nhận đủ chữ)".into());
+            finish(Stage::Messaged, parts.join("; "), true);
+            st.next_camp_at = Some(Instant::now() + Duration::from_secs(rnd(lo, hi)));
+            return Ok(true);
+        }
+        Ok(_) => parts.push("tin chưa gửi được (còn nằm trong ô nhập)".into()),
+        Err(e) => parts.push(format!("nhắn lỗi: {e}")),
+    }
+    if sent_ok && !files.is_empty() {
+        std::thread::sleep(Duration::from_millis(rnd(1500, 3500)));
+        match send_files(cdp, t, &name, &files) {
+            Ok(n) => parts.push(format!("{n} ảnh")),
+            Err(e) => parts.push(format!("ảnh lỗi: {e}")),
+        }
+    }
+    if sent_ok {
+        campaign::update_run(&t.id, |r| {
+            r.recent.push(msgs.join("\n"));
+            let n = r.recent.len();
+            if n > 4 {
+                r.recent.drain(..n - 4);
+            }
+        });
+        finish(Stage::Messaged, parts.join("; "), true);
+        push_event(hwnd, format!("{} · chiến dịch WhatsApp", t.name), format!("Đã nhắn {} ({}): {}", c.name, c.phone, parts.join("; ")));
+    } else {
+        // có thể đã gửi một phần: ghi "Lỗi" để bạn xem lại, không tự gửi lại cho khách này
+        finish(Stage::Failed, parts.join("; "), true);
+    }
+    st.next_camp_at = Some(Instant::now() + Duration::from_secs(rnd(lo, hi)));
+    Ok(true)
+}
+
 /// Tìm số trên Zalo Web và mở hội thoại với người đó.
 const FRIEND_ACTION_LABEL: &str = r"^(?:Gửi (?:yêu cầu |lời mời )?)?Kết bạn$";
 const FRIEND_PENDING_LABEL: &str = r"đã gửi (?:yêu cầu |lời mời )?kết bạn|đang chờ người này đồng ý";
@@ -669,30 +968,10 @@ pub(super) fn step(cdp: &mut Cdp, t: &Target, conn: &Connection, st: &mut AccSta
             }
             return Ok(false);
         }
-        campaign::update_run(&t.id, |r| {
-            r.running = false;
-            r.last = "Đã liên hệ hết danh sách — chiến dịch dừng.".into();
-        });
-        log(&format!("Chiến dịch [{}]: đã liên hệ hết danh sách, dừng", t.name));
-        push_event(hwnd, format!("{} · chiến dịch xong", t.name), "Đã liên hệ hết các số trong danh sách.".into());
+        campaign_done(t, hwnd);
         return Ok(false);
     };
-    // chiến dịch (lô) chạy lần lượt: hết lô cũ mới sang lô mới — báo khi chuyển
-    if run.batch != c.batch {
-        let left = pend.iter().filter(|x| x.batch == c.batch).count();
-        if !run.batch.is_empty() {
-            log(&format!("Chiến dịch [{}]: xong «{}» — chuyển sang «{}» ({left} số)", t.name, run.batch, c.batch));
-            push_event(
-                hwnd,
-                format!("{} · xong chiến dịch «{}»", t.name, run.batch),
-                format!("Bắt đầu chiến dịch «{}» ({left} số).", c.batch),
-            );
-        } else {
-            log(&format!("Chiến dịch [{}]: chạy «{}» ({left} số)", t.name, c.batch));
-        }
-        let b = c.batch.clone();
-        campaign::update_run(&t.id, |r| r.batch = b);
-    }
+    note_batch(t, &run, &pend, &c, hwnd);
 
     // 1) AI viết sẵn cho người kế tiếp (chạy nền — trong lúc chờ, trợ lý AI vẫn trả lời khách bình thường)
     let draft = match draft_get(&t.id) {
@@ -702,21 +981,7 @@ pub(super) fn step(cdp: &mut Cdp, t: &Target, conn: &Connection, st: &mut AccSta
         }
         Some((p, None)) if p == c.phone => return Ok(false),
         Some((p, Some(Err(e)))) if p == c.phone => {
-            draft_set(&t.id, None);
-            // lỗi phía AI (Ollama bận / quá thời gian…) không phải lỗi của số này: giữ "Mới" và thử lại sau,
-            // chỉ bỏ qua số sau AI_TRIES lần lỗi liên tiếp
-            let n = ai_fail(&t.id, &c.phone);
-            if n < AI_TRIES {
-                campaign::set_stage(&t.id, &c.phone, Stage::New, &format!("AI chưa viết được tin (lần {n}/{AI_TRIES}), sẽ thử lại: {e}"));
-                log(&format!("Chiến dịch [{}]: AI chưa viết được tin cho {} ({}), lần {n}/{AI_TRIES} — thử lại sau 5 phút: {e}", t.name, c.name, c.phone));
-                draft_wait_set(&t.id, Duration::from_secs(300));
-            } else {
-                ai_fail_clear(&t.id, &c.phone);
-                campaign::set_stage(&t.id, &c.phone, Stage::Failed, &format!("AI không viết được tin ({AI_TRIES} lần): {e}"));
-                log(&format!("Chiến dịch [{}]: AI không viết được tin cho {} ({}) sau {AI_TRIES} lần: {e}", t.name, c.name, c.phone));
-                draft_wait_set(&t.id, Duration::from_secs(60));
-            }
-            st.next_camp_at = Some(Instant::now() + Duration::from_secs(30));
+            draft_failed(t, &c, &e, st);
             return Ok(false);
         }
         _ if draft_wait(&t.id) => return Ok(false),
@@ -774,18 +1039,7 @@ pub(super) fn step(cdp: &mut Cdp, t: &Target, conn: &Connection, st: &mut AccSta
                 "nữ" => note.push_str("\nGiới tính theo hồ sơ Zalo: nữ — gọi \"chị\"."),
                 _ => {}
             }
-            draft_set(&t.id, Some((c.phone.clone(), None)));
-            campaign::update_run(&t.id, |r| r.last = format!("AI đang viết tin cho {} ({})…", c.name, c.phone));
-            let (acc, conn, cfg, name, note, phone) =
-                (t.id.clone(), conn.clone(), cfg.clone(), ai_name, note.trim().to_string(), c.phone.clone());
-            let (variant, recent) = (run.total, run.recent.clone());
-            std::thread::spawn(move || {
-                let r = campaign::write_varied(&conn, &cfg, &name, &note, variant, &recent);
-                // chỉ nhận kết quả nếu vẫn đang chờ đúng người này
-                if draft_get(&acc).map(|(p, x)| p == phone && x.is_none()).unwrap_or(false) {
-                    draft_set(&acc, Some((phone, Some(r))));
-                }
-            });
+            spawn_draft(t, conn, &cfg, &run, &c, ai_name, note);
             return Ok(false);
         }
     };
@@ -1115,6 +1369,45 @@ mod alias_tests {
         let t0 = std::time::Instant::now();
         let r = add_friend(&mut cdp, &msg).unwrap();
         println!("KẾT QUẢ ({} ms): {r}", t0.elapsed().as_millis());
+    }
+
+    /// GỬI THẬT trên WhatsApp đúng chuỗi của chiến dịch: lưu danh bạ -> mở hội thoại theo số -> bài mẫu (thay tên,
+    /// tách bằng ---) -> ảnh. Dùng số của CHÍNH tài khoản (chat "nhắn cho chính mình"):
+    /// `$env:MLC_PORT="…"; $env:MLC_PHONE="…"; $env:MLC_IMG="…png"; cargo test live_wa_campaign_flow -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_wa_campaign_flow() {
+        crate::gfx::gdiplus_init();
+        let port: u16 = std::env::var("MLC_PORT").unwrap().parse().unwrap();
+        let phone = std::env::var("MLC_PHONE").unwrap();
+        let img = std::env::var("MLC_IMG").unwrap();
+        let mut cdp = Cdp::connect(port).unwrap();
+        let intl = crate::wa::intl_phone(&phone);
+        let cname = alias_for("Nguyễn Văn An", "", &phone);
+        match crate::wa::save_contact(&mut cdp, &cname, &intl).unwrap() {
+            crate::wa::ContactSave::Saved => println!("LƯU DANH BẠ: đã lưu {cname}"),
+            crate::wa::ContactSave::Exists => println!("LƯU DANH BẠ: số đã có trong danh bạ"),
+            crate::wa::ContactSave::NotOnWhatsApp => panic!("số chưa dùng WhatsApp"),
+            crate::wa::ContactSave::Failed(e) => println!("LƯU DANH BẠ: lỗi ({e}) — vẫn gửi"),
+        }
+        let name = match crate::wa::open_phone(&mut cdp, &intl).unwrap() {
+            crate::wa::PhoneOpen::Open(n) => n,
+            crate::wa::PhoneOpen::Invalid(w) => panic!("không dùng WhatsApp: {w}"),
+            crate::wa::PhoneOpen::Timeout(w) => panic!("hết giờ: {w}"),
+        };
+        println!("MỞ HỘI THOẠI: {name}");
+        let tpl = "[THỬ MINHLAND] 🏙️ 𝐌𝐄𝐓𝐑𝐎𝐍𝐀𝐒 𝐓𝐇𝐔 𝐓𝐇𝐈𝐄𝐌\n❗️1PN (46–63m²)\n❗️2PN (74–110m²)\n---\nHi [name],\nSonKim Land has officially introduced METRONAS THU THIEM today.";
+        let msgs = campaign::wa_template_messages(tpl, "Nguyễn Văn An");
+        assert_eq!(cdp.eval_json(crate::wa::FOCUS_JS).unwrap()["ok"], json!(true));
+        let t0 = Target { id: "test".into(), name: "test".into(), port, active: false };
+        let (n, intr) = send_messages(&mut cdp, &t0, &name, &msgs, 0).unwrap();
+        println!("GỬI TIN: {n}/{} tin, bị ngắt: {}", msgs.len(), intr.is_some());
+        std::thread::sleep(Duration::from_millis(2000));
+        println!("GỬI ẢNH: {:?}", send_files(&mut cdp, &t0, &name, &[img]));
+        let last: Vec<Msg> = serde_json::from_value(cdp.eval_json(&read_for(true, 4)).unwrap()).unwrap();
+        for m in last {
+            println!("  [{}] {}", if m.me { "mình" } else { "khách" }, m.text.replace('\n', " / "));
+        }
     }
 
     /// Xuất JS gửi lời mời kết bạn ra thư mục MLC_OUT để kiểm tra cú pháp:

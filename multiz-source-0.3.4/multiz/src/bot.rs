@@ -1217,9 +1217,16 @@ fn step_inner(cdp: &mut Cdp, t: &Target, a: &AccountAi, conn: &Connection, st: &
         return Ok(());
     }
 
-    // 3b) Chiến dịch kết bạn & nhắn tin cho Danh sách SĐT
-    if any_campaign && !cdp.wa && campaign_bot::step(cdp, t, conn, st, &now, hwnd)? {
-        return Ok(());
+    // 3b) Chiến dịch kết bạn & nhắn tin cho Danh sách SĐT (WhatsApp: nhắn tin theo số, không có kết bạn)
+    if any_campaign {
+        let acted = if cdp.wa {
+            campaign_bot::step_wa(cdp, t, conn, st, &now, hwnd)?
+        } else {
+            campaign_bot::step(cdp, t, conn, st, &now, hwnd)?
+        };
+        if acted {
+            return Ok(());
+        }
     }
 
     // 4) Chăm khách: chủ động nhắn khách đến lượt

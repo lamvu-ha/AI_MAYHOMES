@@ -150,6 +150,12 @@ unsafe fn collect(d: &Dlg) -> Result<Campaign, String> {
     if c.delay_max < c.delay_min {
         std::mem::swap(&mut c.delay_min, &mut c.delay_max);
     }
+    if campaign::is_wa_account(&d.accounts[d.cur].0) && c.delay_min < campaign::WA_DELAY_MIN {
+        return Err(format!(
+            "WhatsApp: nghỉ giữa 2 người tối thiểu {} phút — WhatsApp khóa số rất nhanh khi nhắn dồn dập cho người lạ.",
+            campaign::WA_DELAY_MIN
+        ));
+    }
     if !crate::ai::valid_hhmm(&c.hours_from) || !crate::ai::valid_hhmm(&c.hours_to) {
         return Err("Khung giờ chạy phải có dạng HH:MM, ví dụ 08:30 và 20:00.".into());
     }
@@ -364,7 +370,37 @@ unsafe fn toggle_run(hwnd: HWND) {
         msg(hwnd, "Chọn \"Dự án tư vấn\" hoặc ghi \"Mục tiêu & lời giới thiệu\" để AI có nội dung chào mời.");
         return;
     }
-    let q = w(&format!(
+    let wa = campaign::is_wa_account(&acc);
+    if camp.message_style == campaign::STYLE_TEMPLATE && campaign::wa_template_messages(&camp.goal, "").is_empty() {
+        msg(hwnd, "Kiểu \"Gửi nguyên bài mẫu\": dán bài mẫu vào ô \"Mục tiêu & lời giới thiệu thêm\".");
+        return;
+    }
+    let q = if wa {
+        let content = if camp.message_style == campaign::STYLE_TEMPLATE {
+            let n = campaign::wa_template_messages(&camp.goal, "").len();
+            if n > 1 { format!("gửi nguyên bài mẫu ({n} tin, tách bằng dòng ---), thay [name] bằng tên khách") } else { "gửi nguyên bài mẫu, thay [name] bằng tên khách".to_string() }
+        } else {
+            "AI viết riêng cho từng người theo dự án / mục tiêu đã chọn".to_string()
+        };
+        w(&format!(
+            "Bắt đầu chiến dịch WhatsApp cho tài khoản \"{acc_name}\"?\n\n\
+             • {left} số chưa liên hệ trong Danh sách SĐT — chạy lần lượt từng chiến dịch, xong lô cũ mới sang lô mới\n\
+             • {queue}\n\
+             • Mỗi người: mở hội thoại theo số (trang WhatsApp tải lại) → gửi tin{}; số không dùng WhatsApp thì bỏ qua\n\
+             • Nội dung: {content}\n\
+             • Tối đa {} người/ngày, nghỉ {}–{} phút giữa 2 người, chạy {}–{}\n\n\
+             Chiến dịch chạy khi ứng dụng mở và WhatsApp của tài khoản này đang đăng nhập; bạn đang dùng tài khoản đó thì tự chờ.\n\
+             ⚠ WhatsApp khóa số rất nhanh khi người nhận bấm \"Báo cáo\" / \"Chặn\". Chỉ gửi cho khách đã đồng ý nhận tin.",
+            if camp.images.is_empty() { String::new() } else { format!(" + {} ảnh", camp.images.len()) },
+            camp.daily_limit,
+            camp.delay_min,
+            camp.delay_max,
+            camp.hours_from,
+            camp.hours_to,
+            queue = campaign::queue_text(&acc),
+        ))
+    } else {
+        w(&format!(
         "Bắt đầu chiến dịch cho tài khoản \"{acc_name}\"?\n\n\
          • {left} số chưa liên hệ trong Danh sách SĐT — chạy lần lượt từng chiến dịch, xong lô cũ mới sang lô mới\n\
          • {queue}\n\
@@ -380,7 +416,8 @@ unsafe fn toggle_run(hwnd: HWND) {
         camp.hours_from,
         camp.hours_to,
         queue = campaign::queue_text(&acc),
-    ));
+        ))
+    };
     let cap = w("Chạy chiến dịch");
     if MessageBoxW(hwnd, q.as_ptr(), cap.as_ptr(), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES {
         return;
@@ -450,6 +487,22 @@ unsafe fn start_preview(hwnd: HWND) {
             return;
         }
     };
+    // WhatsApp + gửi nguyên bài mẫu: không cần AI, hiện đúng các tin sẽ gửi
+    let wa = DLG.with(|dd| dd.borrow().as_ref().map(|d| campaign::is_wa_account(&d.accounts[d.cur].0)).unwrap_or(false));
+    if wa && camp.message_style == campaign::STYLE_TEMPLATE {
+        let m = campaign::wa_template_messages(&camp.goal, &name);
+        let t = if m.is_empty() {
+            "Chưa có bài mẫu: dán nội dung vào ô \"Mục tiêu & lời giới thiệu thêm\".".to_string()
+        } else {
+            m.iter()
+                .enumerate()
+                .map(|(i, x)| format!("Tin {} ({} ký tự):\n{x}", i + 1, x.chars().count()))
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        };
+        set_text(result, &t);
+        return;
+    }
     EnableWindow(btn, 0);
     set_text(result, "AI đang đọc dữ liệu dự án và viết… (khoảng 30–90 giây)");
     let conn = crate::ai::AiConfig::load().connection;
@@ -687,7 +740,7 @@ pub fn open(owner: HWND, accounts: Vec<(String, String)>, selected: Option<Strin
         };
         let btn = |t: &str, x: i32, y: i32, wd: i32, id: i32| mk("BUTTON", t, WS_TABSTOP | BS_PUSHBUTTON as u32, x, y, wd, 32, id);
 
-        label("Tài khoản Zalo gửi", LX, 56, LW);
+        label("Tài khoản gửi (Zalo / WhatsApp)", LX, 56, LW);
         let account = mk("COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32, FX, 56, 300, 240, ID_ACCOUNT);
         for (_, name) in &accounts {
             let v = w(name);

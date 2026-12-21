@@ -175,16 +175,48 @@ const PHOTOS_ITEM_JS: &str = wa_js!(
 /// Khung xem trước ảnh trước khi gửi: toạ độ nút Gửi (không nằm trong ô nhập của hội thoại).
 const MEDIA_SEND_JS: &str = wa_js!(
     r#"
+  // nhãn nút đổi theo bản WhatsApp: "Gửi" / "Send", bản 12/2026: "Gửi 1 mục đã chọn" / "Send 1 selected item";
+  // biểu tượng: data-icon="send…" (cũ) hoặc <svg><title>ic-send-filled</title> (mới)
   const footer = document.querySelector('#main footer');
-  const cands = [...document.querySelectorAll('[role="button"][aria-label], button[aria-label], div[aria-label], span[data-icon]')]
-    .filter(e => vis(e) && !(footer && footer.contains(e)))
-    .filter(e => /^(Send|Gửi)$/i.test(e.getAttribute('aria-label') || '') || /^(send|wds-ic-send-filled|send-light)$/.test(e.getAttribute('data-icon') || ''));
+  const SEND_ICON = /^(send|send-light|wds-ic-send-filled|ic-send|ic-send-filled)$/;
+  const cands = [...document.querySelectorAll('[role="button"], button, div[aria-label], span[data-icon]')]
+    .filter(e => vis(e) && !(footer && footer.contains(e)) && e.getAttribute('aria-disabled') !== 'true')
+    .filter(e => /^(Send|Gửi)( |$)/i.test(e.getAttribute('aria-label') || '')
+      || SEND_ICON.test(e.getAttribute('data-icon') || '')
+      || (e.matches('[role="button"], button') && SEND_ICON.test(t(e.querySelector(':scope svg title')))));
   if (!cands.length) return JSON.stringify({ ok: false });
-  const b = cands[cands.length - 1];
+  // ưu tiên nút "Gửi N mục đã chọn" / "Send N selected …" của khung xem trước
+  const best = cands.filter(e => /mục|selected|item/i.test(e.getAttribute('aria-label') || ''));
+  const b = best.length ? best[best.length - 1] : cands[cands.length - 1];
   const p = center(b);
   return JSON.stringify({ ok: true, x: p.x, y: p.y });
 "#
 );
+
+/// Hộp "Bỏ lựa chọn?" / "Discard …?" hiện ra khi đóng khung xem trước ảnh: toạ độ nút "Bỏ" / "Discard".
+const DISCARD_BTN_JS: &str = wa_js!(
+    r#"
+  const b = [...document.querySelectorAll('[role="dialog"] button, [role="dialog"] [role="button"], [data-wds-dialog-overlay] ~ * button, button')]
+    .filter(vis).find(e => /^(Bỏ|Discard)$/i.test(t(e)));
+  if (!b) return JSON.stringify({ ok: false });
+  const p = center(b);
+  return JSON.stringify({ ok: true, x: p.x, y: p.y });
+"#
+);
+
+/// Đóng khung xem trước ảnh chưa gửi được (Esc, rồi xác nhận "Bỏ" nếu WhatsApp hỏi) để giao diện không bị kẹt.
+fn discard_media(cdp: &mut Cdp) {
+    let _ = press_escape(cdp);
+    for _ in 0..6 {
+        std::thread::sleep(Duration::from_millis(300));
+        if let Ok(v) = cdp.eval_json(DISCARD_BTN_JS) {
+            if v["ok"] == json!(true) {
+                let _ = cdp.click(v["x"].as_f64().unwrap_or(0.0), v["y"].as_f64().unwrap_or(0.0));
+                return;
+            }
+        }
+    }
+}
 
 /// Người nhận cho "Gửi tin chủ động": các hội thoại 1-1 trong danh sách chat (cuộn hết danh sách vì WhatsApp chỉ vẽ
 /// các dòng đang hiện, rồi cuộn về chỗ cũ). Bỏ nhóm, kênh, tài khoản hệ thống và chat với chính mình. Tên lấy đúng
@@ -335,7 +367,7 @@ pub fn send_files(cdp: &mut Cdp, acc_name: &str, conv_name: &str, files: &[Strin
         }
     }
     if !sent_click {
-        let _ = press_escape(cdp);
+        discard_media(cdp);
         return Err("đã chọn ảnh nhưng không thấy nút Gửi trong khung xem trước".into());
     }
     let start = Instant::now();
@@ -355,6 +387,323 @@ pub fn send_files(cdp: &mut Cdp, acc_name: &str, conv_name: &str, files: &[Strin
         return Ok(files.len());
     }
     Err("đã bấm gửi ảnh nhưng chưa thấy ảnh hiện trong hội thoại sau 60 giây".into())
+}
+
+/// Sau khi mở web.whatsapp.com/send?phone=…: trang mới đã tải chưa, hội thoại với số đó đã mở chưa, hay WhatsApp báo
+/// số không hợp lệ (số không dùng WhatsApp). `window.__mlcNav` do Rust đặt trên trang CŨ trước khi chuyển trang:
+/// còn thấy thì trang cũ chưa được thay, chưa được đọc gì.
+const PHONE_OPEN_JS: &str = wa_js!(
+    r#"
+  if (window.__mlcNav) return JSON.stringify({ state: 'old' });
+  const dlg = [...document.querySelectorAll('[role="dialog"], [data-animate-modal-popup="true"]')].find(vis);
+  const dt = dlg ? t(dlg) : '';
+  if (/invalid|không hợp lệ|isn.t on WhatsApp|not on WhatsApp|không có trên WhatsApp|không dùng WhatsApp/i.test(dt)) {
+    const btns = [...dlg.querySelectorAll('button, [role="button"]')].filter(vis);
+    const p = btns.length ? center(btns[btns.length - 1]) : null;
+    return JSON.stringify({ state: 'invalid', text: dt.slice(0, 160), x: p ? p.x : 0, y: p ? p.y : 0 });
+  }
+  const name = headerName();
+  if (pane && compose() && name) return JSON.stringify({ state: 'open', name });
+  return JSON.stringify({ state: pane ? 'wait' : 'loading', text: dt.slice(0, 160) });
+"#
+);
+
+/// Kết quả mở hội thoại theo số điện thoại.
+pub enum PhoneOpen {
+    /// đã mở hội thoại; tên WhatsApp hiển thị trên đầu hội thoại (số dạng "+84 90 123 45 67" hoặc tên trong danh bạ)
+    Open(String),
+    /// WhatsApp báo số không hợp lệ: số không dùng WhatsApp
+    Invalid(String),
+    /// trang không tải xong / không mở được hội thoại trong thời gian chờ (không phải lỗi của số này)
+    Timeout(String),
+}
+
+/// Mở hội thoại với một số bất kỳ (kể cả chưa từng nhắn) bằng đường dẫn chính thức "Click to chat" của WhatsApp:
+/// web.whatsapp.com/send?phone=<số quốc tế>. Trang WhatsApp Web tải lại rồi tự mở hội thoại với số đó.
+/// `intl`: chỉ gồm chữ số, có mã nước (vd 84901234567).
+pub fn open_phone(cdp: &mut Cdp, intl: &str) -> Result<PhoneOpen, String> {
+    let _ = cdp.eval_json("(() => { window.__mlcNav = 1; return '{}'; })()");
+    cdp.navigate(&format!("https://web.whatsapp.com/send?phone={intl}"))?;
+    std::thread::sleep(Duration::from_secs(3));
+    let start = Instant::now();
+    let mut last = String::from("trang chưa tải");
+    while start.elapsed() < Duration::from_secs(60) {
+        // trang đang tải lại: lệnh đọc có thể lỗi vì trang cũ vừa bị thay -> thử lại
+        let v = match cdp.eval_json(PHONE_OPEN_JS) {
+            Ok(v) => v,
+            Err(e) => {
+                last = e;
+                std::thread::sleep(Duration::from_millis(1000));
+                continue;
+            }
+        };
+        match v["state"].as_str().unwrap_or("") {
+            "open" => {
+                let name = v["name"].as_str().unwrap_or("").to_string();
+                // tên là số điện thoại thì phải đúng số cần mở (tên trong danh bạ thì không so được)
+                let digits: String = name.chars().filter(|c| c.is_ascii_digit()).collect();
+                let looks_phone = name.chars().all(|c| c.is_ascii_digit() || " +-().".contains(c));
+                if looks_phone && digits.len() >= 8 && digits != intl {
+                    return Ok(PhoneOpen::Timeout(format!("WhatsApp mở hội thoại khác (\"{name}\")")));
+                }
+                std::thread::sleep(Duration::from_millis(1500));
+                return Ok(PhoneOpen::Open(name));
+            }
+            "invalid" => {
+                let text = v["text"].as_str().unwrap_or("").to_string();
+                let (x, y) = (v["x"].as_f64().unwrap_or(0.0), v["y"].as_f64().unwrap_or(0.0));
+                if x > 0.0 && y > 0.0 {
+                    let _ = cdp.click(x, y);
+                } else {
+                    let _ = press_escape(cdp);
+                }
+                return Ok(PhoneOpen::Invalid(text));
+            }
+            "loading" => last = "WhatsApp chưa tải xong (hoặc chưa đăng nhập)".into(),
+            "old" => last = "trang chưa tải lại".into(),
+            _ => last = "chưa mở được hội thoại".into(),
+        }
+        std::thread::sleep(Duration::from_millis(1000));
+    }
+    Ok(PhoneOpen::Timeout(last))
+}
+
+/// Nút "Đoạn chat mới" / "New chat" (cột trái).
+const NEW_CHAT_BTN_JS: &str = wa_js!(
+    r#"
+  const b = [...document.querySelectorAll('button[aria-label], [role="button"][aria-label]')]
+    .find(e => vis(e) && /^(Đoạn chat mới|New chat)$/i.test(e.getAttribute('aria-label')) && !e.disabled && e.getAttribute('aria-disabled') !== 'true');
+  if (!b) return JSON.stringify({ ok: false, why: 'không thấy nút Đoạn chat mới' });
+  const p = center(b);
+  return JSON.stringify({ ok: true, x: p.x, y: p.y });
+"#
+);
+
+/// Mục "Người liên hệ mới" / "New contact" trong bảng Đoạn chat mới.
+const NEW_CONTACT_ITEM_JS: &str = wa_js!(
+    r#"
+  const b = [...document.querySelectorAll('[role="button"][aria-label], button[aria-label]')]
+    .find(e => vis(e) && /^(Người liên hệ mới|New contact)$/i.test(e.getAttribute('aria-label')));
+  if (!b) return JSON.stringify({ ok: false });
+  const p = center(b);
+  return JSON.stringify({ ok: true, x: p.x, y: p.y });
+"#
+);
+
+/// Biểu mẫu "Người liên hệ mới": toạ độ các ô, quốc gia đang chọn, câu WhatsApp báo về số vừa nhập, nút Lưu.
+const CONTACT_FORM_JS: &str = wa_js!(
+    r#"
+  const pos = (e) => e && vis(e) ? center(e) : null;
+  const first = [...document.querySelectorAll('[contenteditable="true"][aria-label]')].find(e => vis(e) && /^(Tên|First name)$/i.test(e.getAttribute('aria-label')));
+  if (!first) return JSON.stringify({ open: false });
+  const phone = [...document.querySelectorAll('input[aria-label]')].find(e => vis(e) && /^(Số điện thoại|Phone number|Phone)$/i.test(e.getAttribute('aria-label')));
+  const addPhone = [...document.querySelectorAll('button, [role="button"]')].find(e => vis(e) && /(Thêm số điện thoại|Add phone number)$/i.test(t(e)));
+  const country = ([...document.querySelectorAll('[aria-label]')].map(e => e.getAttribute('aria-label')).find(a => /^(Quốc gia|Country)/i.test(a)) || '');
+  const save = [...document.querySelectorAll('[aria-label]')].find(e => vis(e) && /^(Lưu người liên hệ|Save contact)$/i.test(e.getAttribute('aria-label')));
+  const back = [...document.querySelectorAll('button[aria-label], [role="button"][aria-label]')].find(e => vis(e) && /^(Quay lại|Back)$/i.test(e.getAttribute('aria-label')));
+  let box = first;
+  for (let k = 0; k < 8 && box && !/(Số điện thoại|Phone)/i.test(box.innerText || ''); k++) box = box.parentElement;
+  const text = clean((box ? box.innerText : '') || '');
+  return JSON.stringify({ open: true, first: pos(first), phone: pos(phone), phoneVal: phone ? phone.value : '', addPhone: pos(addPhone),
+                          country, save: pos(save), back: pos(back), text: text.slice(0, 400) });
+"#
+);
+
+/// Kết quả lưu người nhận vào danh bạ WhatsApp.
+pub enum ContactSave {
+    /// đã lưu (WhatsApp xác nhận số đang dùng WhatsApp)
+    Saved,
+    /// số đã có trong danh bạ WhatsApp (không lưu trùng)
+    Exists,
+    /// WhatsApp báo số này chưa dùng WhatsApp (không lưu)
+    NotOnWhatsApp,
+    /// không lưu được (giao diện khác, quốc gia mặc định không phải +84…): bỏ qua bước lưu, vẫn nhắn tin
+    Failed(String),
+}
+
+fn at(v: &Value, k: &str) -> Option<(f64, f64)> {
+    let p = &v[k];
+    (p.is_object()).then(|| (p["x"].as_f64().unwrap_or(0.0), p["y"].as_f64().unwrap_or(0.0)))
+}
+
+/// Đóng biểu mẫu người liên hệ (nút Quay lại; WhatsApp hỏi bỏ thay đổi thì chọn "Bỏ").
+fn close_contact_form(cdp: &mut Cdp) {
+    for _ in 0..3 {
+        let Ok(f) = cdp.eval_json(CONTACT_FORM_JS) else { return };
+        if f["open"] != json!(true) {
+            break;
+        }
+        match at(&f, "back") {
+            Some((x, y)) => {
+                let _ = cdp.click(x, y);
+            }
+            None => {
+                let _ = press_escape(cdp);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(600));
+        if let Ok(v) = cdp.eval_json(DISCARD_BTN_JS) {
+            if v["ok"] == json!(true) {
+                let _ = cdp.click(v["x"].as_f64().unwrap_or(0.0), v["y"].as_f64().unwrap_or(0.0));
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+    }
+    // bảng "Đoạn chat mới" còn mở thì bấm Quay lại để về danh sách chat
+    for _ in 0..2 {
+        match cdp.eval_json(NEW_CONTACT_ITEM_JS) {
+            Ok(v) if v["ok"] == json!(true) => {}
+            _ => return,
+        }
+        match cdp.eval_json(SIDE_BACK_JS) {
+            Ok(b) if b["ok"] == json!(true) => {
+                let _ = cdp.click(b["x"].as_f64().unwrap_or(0.0), b["y"].as_f64().unwrap_or(0.0));
+            }
+            _ => {
+                let _ = press_escape(cdp);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(600));
+    }
+}
+
+/// Nút "Quay lại" / "Back" của bảng đang mở ở cột trái.
+const SIDE_BACK_JS: &str = wa_js!(
+    r#"
+  const b = [...document.querySelectorAll('button[aria-label], [role="button"][aria-label]')]
+    .find(e => vis(e) && /^(Quay lại|Back)$/i.test(e.getAttribute('aria-label')) && e.getBoundingClientRect().x < (main ? main.getBoundingClientRect().x : 600));
+  if (!b) return JSON.stringify({ ok: false });
+  const p = center(b);
+  return JSON.stringify({ ok: true, x: p.x, y: p.y });
+"#
+);
+
+/// Lưu số `intl` (84…) vào danh bạ WhatsApp với tên `name` qua "Đoạn chat mới" → "Người liên hệ mới" (bấm / gõ
+/// bằng chuột, bàn phím thật). Khi nhập số, WhatsApp tự báo số có dùng WhatsApp không — dùng luôn để bỏ qua số
+/// không có WhatsApp mà không phải tải lại trang. Không bật "Đồng bộ với điện thoại".
+pub fn save_contact(cdp: &mut Cdp, name: &str, intl: &str) -> Result<ContactSave, String> {
+    let r = save_contact_inner(cdp, name, intl);
+    close_contact_form(cdp);
+    r
+}
+
+fn save_contact_inner(cdp: &mut Cdp, name: &str, intl: &str) -> Result<ContactSave, String> {
+    let Some(national) = intl.strip_prefix("84").filter(|n| n.len() >= 8) else {
+        return Ok(ContactSave::Failed(format!("chỉ lưu được số Việt Nam (+84), số này: +{intl}")));
+    };
+    // bảng "Đoạn chat mới" đang mở sẵn thì dùng luôn
+    if cdp.eval_json(NEW_CONTACT_ITEM_JS)?["ok"] != json!(true) {
+        let b = cdp.eval_json(NEW_CHAT_BTN_JS)?;
+        if b["ok"] != json!(true) {
+            return Ok(ContactSave::Failed(b["why"].as_str().unwrap_or("không thấy nút Đoạn chat mới").into()));
+        }
+        cdp.click(b["x"].as_f64().unwrap_or(0.0), b["y"].as_f64().unwrap_or(0.0))?;
+    }
+    let mut item = json!({ "ok": false });
+    for _ in 0..12 {
+        std::thread::sleep(Duration::from_millis(250));
+        item = cdp.eval_json(NEW_CONTACT_ITEM_JS)?;
+        if item["ok"] == json!(true) {
+            break;
+        }
+    }
+    if item["ok"] != json!(true) {
+        return Ok(ContactSave::Failed("không thấy mục \"Người liên hệ mới\"".into()));
+    }
+    cdp.click(item["x"].as_f64().unwrap_or(0.0), item["y"].as_f64().unwrap_or(0.0))?;
+    let mut f = json!({ "open": false });
+    for _ in 0..12 {
+        std::thread::sleep(Duration::from_millis(250));
+        f = cdp.eval_json(CONTACT_FORM_JS)?;
+        if f["open"] == json!(true) {
+            break;
+        }
+    }
+    if f["open"] != json!(true) {
+        return Ok(ContactSave::Failed("không mở được biểu mẫu người liên hệ mới".into()));
+    }
+    if f["phone"].is_null() {
+        if let Some((x, y)) = at(&f, "addPhone") {
+            cdp.click(x, y)?;
+            std::thread::sleep(Duration::from_millis(700));
+            f = cdp.eval_json(CONTACT_FORM_JS)?;
+        }
+    }
+    let (Some(first), Some(phone)) = (at(&f, "first"), at(&f, "phone")) else {
+        return Ok(ContactSave::Failed("biểu mẫu người liên hệ thiếu ô tên / số điện thoại".into()));
+    };
+    if !f["country"].as_str().unwrap_or("").contains("+84") {
+        return Ok(ContactSave::Failed(format!("quốc gia mặc định của biểu mẫu không phải +84 ({})", f["country"].as_str().unwrap_or("?"))));
+    }
+    cdp.click(first.0, first.1)?;
+    std::thread::sleep(Duration::from_millis(200));
+    cdp.clear_focused()?;
+    cdp.insert_text(name)?;
+    std::thread::sleep(Duration::from_millis(300));
+    cdp.click(phone.0, phone.1)?;
+    std::thread::sleep(Duration::from_millis(200));
+    cdp.clear_focused()?;
+    cdp.insert_text(national)?;
+    // WhatsApp tra số (vài giây): "đang sử dụng WhatsApp" -> lưu; "chưa sử dụng WhatsApp" -> không có WhatsApp
+    let mut last = String::new();
+    for _ in 0..30 {
+        std::thread::sleep(Duration::from_millis(400));
+        let f = cdp.eval_json(CONTACT_FORM_JS)?;
+        let text = f["text"].as_str().unwrap_or("").to_string();
+        let digits: String = f["phoneVal"].as_str().unwrap_or("").chars().filter(|c| c.is_ascii_digit()).collect();
+        if digits != national {
+            return Ok(ContactSave::Failed(format!("ô số điện thoại nhận sai số ({digits})")));
+        }
+        if says_not_on_whatsapp(&text) {
+            return Ok(ContactSave::NotOnWhatsApp);
+        }
+        if says_in_contacts(&text) {
+            return Ok(ContactSave::Exists);
+        }
+        if says_on_whatsapp(&text) {
+            let Some((x, y)) = at(&f, "save") else {
+                return Ok(ContactSave::Failed("không thấy nút Lưu người liên hệ".into()));
+            };
+            std::thread::sleep(Duration::from_millis(400));
+            cdp.click(x, y)?;
+            for _ in 0..20 {
+                std::thread::sleep(Duration::from_millis(300));
+                if cdp.eval_json(CONTACT_FORM_JS)?["open"] != json!(true) {
+                    return Ok(ContactSave::Saved);
+                }
+            }
+            return Ok(ContactSave::Failed("đã bấm Lưu nhưng biểu mẫu chưa đóng".into()));
+        }
+        last = text;
+    }
+    Ok(ContactSave::Failed(format!("WhatsApp chưa báo số có dùng WhatsApp không ({})", last.chars().take(120).collect::<String>())))
+}
+
+/// Câu WhatsApp báo số chưa dùng WhatsApp.
+fn says_not_on_whatsapp(text: &str) -> bool {
+    let l = text.to_lowercase();
+    l.contains("chưa sử dụng whatsapp") || l.contains("không sử dụng whatsapp") || l.contains("not on whatsapp") || l.contains("isn't on whatsapp") || l.contains("is not on whatsapp")
+}
+
+/// Câu WhatsApp báo số đã có trong danh bạ.
+fn says_in_contacts(text: &str) -> bool {
+    let l = text.to_lowercase();
+    l.contains("đã có trong danh bạ") || l.contains("already in your contacts") || l.contains("already a contact")
+}
+
+/// Câu WhatsApp báo số đang dùng WhatsApp.
+fn says_on_whatsapp(text: &str) -> bool {
+    let l = text.to_lowercase();
+    l.contains("đang sử dụng whatsapp") || l.contains("is on whatsapp") || l.contains("uses whatsapp")
+}
+
+/// Số trong Danh sách SĐT (dạng 0901234567) -> dạng quốc tế cho WhatsApp (84901234567).
+pub fn intl_phone(phone: &str) -> String {
+    let d: String = phone.chars().filter(|c| c.is_ascii_digit()).collect();
+    match d.strip_prefix('0') {
+        Some(rest) => format!("84{rest}"),
+        None => d,
+    }
 }
 
 static LAST: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
@@ -433,6 +782,65 @@ pub fn start_viewport_keeper() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn intl() {
+        assert_eq!(super::intl_phone("0901234567"), "84901234567");
+        assert_eq!(super::intl_phone("0391110003"), "84391110003");
+    }
+
+    /// GỬI THẬT ảnh theo đúng đường của chiến dịch (mở theo số -> gửi ảnh). Nên dùng số của CHÍNH tài khoản (chat
+    /// "nhắn cho chính mình"): `$env:MLC_PORT="…"; $env:MLC_PHONE="…"; $env:MLC_IMG="…png"; cargo test live_wa_send_image -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_wa_send_image() {
+        let port: u16 = std::env::var("MLC_PORT").unwrap().parse().unwrap();
+        let phone = std::env::var("MLC_PHONE").unwrap();
+        let img = std::env::var("MLC_IMG").unwrap();
+        let mut c = crate::cdp::Cdp::connect(port).unwrap();
+        let name = match super::open_phone(&mut c, &super::intl_phone(&phone)).unwrap() {
+            super::PhoneOpen::Open(n) => n,
+            super::PhoneOpen::Invalid(w) => panic!("không dùng WhatsApp: {w}"),
+            super::PhoneOpen::Timeout(w) => panic!("hết giờ: {w}"),
+        };
+        println!("ĐÃ MỞ: {name}");
+        println!("GỬI ẢNH: {:?}", super::send_files(&mut c, "test", &name, &[img]));
+    }
+
+    /// Lưu THẬT một số vào danh bạ WhatsApp (số chưa dùng WhatsApp thì không lưu):
+    /// `$env:MLC_PORT="…"; $env:MLC_PHONE="09…"; $env:MLC_NAME="Tên 09…"; cargo test live_wa_save_contact -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_wa_save_contact() {
+        let port: u16 = std::env::var("MLC_PORT").unwrap().parse().unwrap();
+        let phone = std::env::var("MLC_PHONE").unwrap();
+        let name = std::env::var("MLC_NAME").unwrap();
+        let mut c = crate::cdp::Cdp::connect(port).unwrap();
+        let t0 = std::time::Instant::now();
+        let r = super::save_contact(&mut c, &name, &super::intl_phone(&phone)).unwrap();
+        let form_left = c.eval_json(super::CONTACT_FORM_JS).unwrap()["open"] == serde_json::json!(true);
+        match r {
+            super::ContactSave::Saved => println!("ĐÃ LƯU ({} ms)", t0.elapsed().as_millis()),
+            super::ContactSave::Exists => println!("ĐÃ CÓ TRONG DANH BẠ ({} ms)", t0.elapsed().as_millis()),
+            super::ContactSave::NotOnWhatsApp => println!("CHƯA DÙNG WHATSAPP ({} ms)", t0.elapsed().as_millis()),
+            super::ContactSave::Failed(e) => println!("LỖI: {e}"),
+        }
+        assert!(!form_left, "biểu mẫu người liên hệ còn mở");
+    }
+
+    /// Mở hội thoại theo số (CHỈ mở, không gửi gì): `$env:MLC_PORT="…"; $env:MLC_PHONE="0901234567"; cargo test live_wa_open_phone -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_wa_open_phone() {
+        let port: u16 = std::env::var("MLC_PORT").unwrap().parse().unwrap();
+        let phone = std::env::var("MLC_PHONE").unwrap();
+        let mut c = crate::cdp::Cdp::connect(port).unwrap();
+        match super::open_phone(&mut c, &super::intl_phone(&phone)).unwrap() {
+            super::PhoneOpen::Open(n) => println!("ĐÃ MỞ: {n}"),
+            super::PhoneOpen::Invalid(w) => println!("KHÔNG DÙNG WHATSAPP: {w}"),
+            super::PhoneOpen::Timeout(w) => println!("HẾT GIỜ: {w}"),
+        }
+    }
+
     /// Đọc thử (chỉ đọc) trang WhatsApp Web: danh sách + hội thoại đang mở + 12 tin gần nhất.
     /// `$env:MLC_PORT="…"; cargo test --release live_wa_read -- --ignored --nocapture`
     #[test]

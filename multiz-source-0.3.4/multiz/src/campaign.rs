@@ -730,12 +730,81 @@ pub fn unify_address_guess(text: &str) -> String {
     }
 }
 
+/// Chỗ đặt tên người nhận trong bài mẫu (bản đầy đủ có dấu đóng đứng trước bản thiếu, vd "<HOTEN>" trước "<HOTEN").
+const NAME_SLOTS: [&str; 18] = [
+    "{ten}", "{TEN}", "{Tên}", "{tên}", "{name}", "{Name}", "[tên]", "[Tên]", "[name]", "[Name]", "[NAME]", "[ten]", "<HOTEN>", "<hoten>",
+    "<TEN>", "<name>", "<HOTEN", "<hoten",
+];
+
+/// Bài mẫu cố định cho WhatsApp -> các tin gửi cho một người. Giữ NGUYÊN bài (không thêm lời chào, không đổi
+/// xưng hô — bài có thể viết bằng tiếng Anh), chỉ thay chỗ đặt tên ([name], {ten}…) bằng tên gọi của khách;
+/// không rõ tên thì bỏ chỗ đặt tên ("Hi [name]," -> "Hi,"). Dòng chỉ có "---" tách bài thành nhiều tin gửi lần lượt.
+pub fn wa_template_messages(template: &str, name: &str) -> Vec<String> {
+    let g = if generic_name(name) { String::new() } else { given_name(name) };
+    let mut s = template.replace('\r', "");
+    for ph in NAME_SLOTS {
+        if g.is_empty() {
+            s = s.replace(&format!(" {ph}"), "");
+        }
+        s = s.replace(ph, &g);
+    }
+    let mut out = vec![];
+    let mut cur: Vec<&str> = vec![];
+    for l in s.split('\n').chain(std::iter::once("---")) {
+        if l.trim() == "---" {
+            let m = cur.iter().map(|x| x.trim_end()).collect::<Vec<_>>().join("\n").trim().to_string();
+            if !m.is_empty() {
+                out.push(cut_chars(&m, TEMPLATE_MAX));
+            }
+            cur.clear();
+        } else {
+            cur.push(l);
+        }
+    }
+    out
+}
+
+/// WhatsApp khóa số rất nhanh khi một số nhắn hàng loạt cho người lạ: nghỉ TỐI THIỂU giữa 2 người (phút).
+pub const WA_DELAY_MIN: u32 = 30;
+/// Mặc định cho tài khoản WhatsApp chưa thiết lập chiến dịch.
+pub const WA_DELAY_MAX: u32 = 40;
+pub const WA_DAILY_LIMIT: u32 = 20;
+
+/// Tài khoản `acc` là tài khoản WhatsApp.
+pub fn is_wa_account(acc: &str) -> bool {
+    crate::config::Config::load().accounts.iter().any(|a| a.id == acc && a.is_wa())
+}
+
+impl Campaign {
+    /// Cấu hình mặc định cho tài khoản WhatsApp: gửi nguyên bài mẫu, 1 người / 30–40 phút, tối đa 20 người/ngày.
+    pub fn wa_default() -> Campaign {
+        Campaign {
+            message_style: STYLE_TEMPLATE.into(),
+            daily_limit: WA_DAILY_LIMIT,
+            delay_min: WA_DELAY_MIN,
+            delay_max: WA_DELAY_MAX,
+            ..Campaign::default()
+        }
+    }
+
+    /// Áp mức nghỉ tối thiểu của WhatsApp (cấu hình cũ lưu theo kiểu Zalo 3–8 phút -> 30–40 phút).
+    pub fn wa_floor(mut self) -> Campaign {
+        if self.delay_min < WA_DELAY_MIN {
+            self.delay_min = WA_DELAY_MIN;
+        }
+        if self.delay_max < self.delay_min {
+            self.delay_max = self.delay_min + (WA_DELAY_MAX - WA_DELAY_MIN);
+        }
+        self
+    }
+}
+
 /// Bài mẫu cố định -> tin cho một người: lời chào có tên ở đầu, thay chỗ đặt tên ({ten}, <HOTEN>…),
 /// giữ nguyên nội dung còn lại (anh/chị được đổi theo giới tính lúc gửi).
 pub fn personalize_template(template: &str, name: &str, you: &str) -> String {
     let g = given_name(name);
     let mut s = template.replace('\r', "");
-    for ph in ["{ten}", "{TEN}", "{Tên}", "{tên}", "{name}", "[tên]", "[Tên]", "<HOTEN>", "<hoten>", "<TEN>", "<HOTEN", "<hoten"] {
+    for ph in NAME_SLOTS {
         s = s.replace(ph, &g);
     }
     let body = s
@@ -858,7 +927,12 @@ impl Outreach {
             }
         }
     }
+    /// Cấu hình chiến dịch của tài khoản. Tài khoản WhatsApp: chưa thiết lập thì lấy mặc định WhatsApp, và luôn nghỉ
+    /// tối thiểu WA_DELAY_MIN phút giữa 2 người.
     pub fn campaign(&self, acc: &str) -> Campaign {
+        if is_wa_account(acc) {
+            return self.campaigns.get(acc).cloned().unwrap_or_else(Campaign::wa_default).wa_floor();
+        }
         self.campaigns.get(acc).cloned().unwrap_or_default()
     }
 
@@ -1493,6 +1567,33 @@ mod tests {
         assert!(m.contains("👉 3 mặt sông") && m.contains("Anh/Chị Sử Contact - 079"), "{m}");
         let m2 = personalize_template(t, "Khách hàng", "anh/chị");
         assert!(m2.starts_with("Dạ em chào anh/chị ạ\n") && m2.contains("Anh/Chị Contact"), "{m2}");
+    }
+
+    #[test]
+    fn wa_template() {
+        let t = "🏙️ METRONAS THỦ THIÊM\r\n❗️1PN (46–63m²)\r\n\r\n---\r\nHi [name],\r\nSonKim Land has officially introduced…  \r\n";
+        let m = wa_template_messages(t, "Nguyễn Văn An");
+        assert_eq!(m.len(), 2, "{m:?}");
+        assert_eq!(m[0], "🏙️ METRONAS THỦ THIÊM\n❗️1PN (46–63m²)");
+        assert_eq!(m[1], "Hi An,\nSonKim Land has officially introduced…");
+        // không rõ tên: bỏ chỗ đặt tên, không để lại "[name]"
+        let m = wa_template_messages(t, "Khách hàng");
+        assert!(m[1].starts_with("Hi,\n"), "{m:?}");
+        let m = wa_template_messages("Chào anh {ten} ạ", "");
+        assert_eq!(m, vec!["Chào anh ạ".to_string()]);
+        // không có dòng --- -> một tin, giữ nguyên dòng trống bên trong
+        assert_eq!(wa_template_messages("a\n\nb", "X").len(), 1);
+        assert!(wa_template_messages("  \n---\n ", "X").is_empty());
+    }
+
+    #[test]
+    fn wa_delay_floor() {
+        let old = Campaign { delay_min: 3, delay_max: 8, ..Campaign::default() }.wa_floor();
+        assert_eq!((old.delay_min, old.delay_max), (WA_DELAY_MIN, WA_DELAY_MAX));
+        let slow = Campaign { delay_min: 45, delay_max: 60, ..Campaign::default() }.wa_floor();
+        assert_eq!((slow.delay_min, slow.delay_max), (45, 60));
+        let d = Campaign::wa_default();
+        assert_eq!((d.delay_min, d.delay_max, d.daily_limit, d.message_style.as_str()), (30, 40, 20, STYLE_TEMPLATE));
     }
 
     #[test]
