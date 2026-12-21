@@ -341,19 +341,28 @@ pub fn send_files(cdp: &mut Cdp, acc_name: &str, conv_name: &str, files: &[Strin
         return Err(b["why"].as_str().unwrap_or("không bấm được nút Đính kèm").to_string());
     }
     cdp.click(b["x"].as_f64().unwrap_or(0.0), b["y"].as_f64().unwrap_or(0.0))?;
-    let mut item = json!({ "ok": false });
-    for _ in 0..10 {
-        std::thread::sleep(Duration::from_millis(250));
-        item = cdp.eval_json(PHOTOS_ITEM_JS)?;
-        if item["ok"] == json!(true) {
+    // menu Đính kèm trượt ra: chờ mục "Ảnh & video" đứng yên rồi mới bấm (bấm lúc đang trượt thì trượt khỏi chỗ —
+    // hay gặp khi cửa sổ Minhland Chat đang thu nhỏ); ô chọn ảnh chưa mở thì thử lại
+    let mut chose = Err(String::from("không mở được menu Đính kèm"));
+    for attempt in 0..3 {
+        let Some((x, y)) = stable_pos(cdp, PHOTOS_ITEM_JS, 12)? else {
+            if attempt == 0 {
+                let _ = press_escape(cdp);
+                return Err("không thấy mục \"Ảnh & video\" trong menu Đính kèm".into());
+            }
+            break;
+        };
+        chose = cdp.choose_files(x, y, files);
+        if chose.is_ok() {
             break;
         }
+        log(&format!("WhatsApp: chưa mở được ô chọn ảnh (lần {}), thử lại", attempt + 1));
+        std::thread::sleep(Duration::from_millis(600));
     }
-    if item["ok"] != json!(true) {
+    if let Err(e) = chose {
         let _ = press_escape(cdp);
-        return Err(item["why"].as_str().unwrap_or("không mở được menu Đính kèm").to_string());
+        return Err(e);
     }
-    cdp.choose_files(item["x"].as_f64().unwrap_or(0.0), item["y"].as_f64().unwrap_or(0.0), files)?;
     // khung xem trước hiện ra -> bấm Gửi
     let mut sent_click = false;
     for _ in 0..40 {
@@ -504,8 +513,54 @@ const CONTACT_FORM_JS: &str = wa_js!(
   let box = first;
   for (let k = 0; k < 8 && box && !/(Số điện thoại|Phone)/i.test(box.innerText || ''); k++) box = box.parentElement;
   const text = clean((box ? box.innerText : '') || '');
-  return JSON.stringify({ open: true, first: pos(first), phone: pos(phone), phoneVal: phone ? phone.value : '', addPhone: pos(addPhone),
+  return JSON.stringify({ open: true, first: pos(first), firstVal: clean(first.innerText || ''), phone: pos(phone), phoneVal: phone ? phone.value : '', addPhone: pos(addPhone),
                           country, save: pos(save), back: pos(back), text: text.slice(0, 400) });
+"#
+);
+
+/// Đưa con trỏ vào ô "Tên" (ARG = "first") hoặc ô "Số điện thoại" (ARG = "phone") của biểu mẫu bằng focus() — không
+/// bấm chuột: lúc cửa sổ Minhland Chat thu nhỏ, Chrome vẽ chậm, cú bấm theo toạ độ có thể rơi nhầm sang ô khác.
+const FOCUS_FIELD_FN: &str = wa_fn!(
+    r#"
+  const el = ARG === 'first'
+    ? [...document.querySelectorAll('[contenteditable="true"][aria-label]')].find(e => vis(e) && /^(Tên|First name)$/i.test(e.getAttribute('aria-label')))
+    : [...document.querySelectorAll('input[aria-label]')].find(e => vis(e) && /^(Số điện thoại|Phone number|Phone)$/i.test(e.getAttribute('aria-label')));
+  if (!el) return JSON.stringify({ ok: false });
+  el.focus();
+  await sleep(150);
+  return JSON.stringify({ ok: document.activeElement === el || el.contains(document.activeElement) });
+"#
+);
+
+/// Gõ `text` vào ô `field` của biểu mẫu người liên hệ (focus bằng JS, xóa chữ cũ, gõ bằng bàn phím thật).
+fn fill_field(cdp: &mut Cdp, field: &str, text: &str) -> Result<bool, String> {
+    if cdp.eval_json(&call(FOCUS_FIELD_FN, &field))?["ok"] != json!(true) {
+        return Ok(false);
+    }
+    cdp.clear_focused()?;
+    std::thread::sleep(Duration::from_millis(150));
+    cdp.insert_text(text)?;
+    std::thread::sleep(Duration::from_millis(300));
+    Ok(true)
+}
+
+/// Nút "Thêm số điện thoại" / "Add phone number" trong biểu mẫu người liên hệ mới.
+const ADD_PHONE_BTN_JS: &str = wa_js!(
+    r#"
+  const b = [...document.querySelectorAll('button, [role="button"]')].find(e => vis(e) && /(Thêm số điện thoại|Add phone number)$/i.test(t(e)));
+  if (!b) return JSON.stringify({ ok: false });
+  const p = center(b);
+  return JSON.stringify({ ok: true, x: p.x, y: p.y });
+"#
+);
+
+/// Nút "Lưu người liên hệ" / "Save contact".
+const SAVE_BTN_JS: &str = wa_js!(
+    r#"
+  const b = [...document.querySelectorAll('[aria-label]')].find(e => vis(e) && /^(Lưu người liên hệ|Save contact)$/i.test(e.getAttribute('aria-label')));
+  if (!b) return JSON.stringify({ ok: false });
+  const p = center(b);
+  return JSON.stringify({ ok: true, x: p.x, y: p.y });
 "#
 );
 
@@ -599,22 +654,18 @@ fn save_contact_inner(cdp: &mut Cdp, name: &str, intl: &str) -> Result<ContactSa
         }
         cdp.click(b["x"].as_f64().unwrap_or(0.0), b["y"].as_f64().unwrap_or(0.0))?;
     }
-    let mut item = json!({ "ok": false });
-    for _ in 0..12 {
-        std::thread::sleep(Duration::from_millis(250));
-        item = cdp.eval_json(NEW_CONTACT_ITEM_JS)?;
-        if item["ok"] == json!(true) {
-            break;
-        }
-    }
-    if item["ok"] != json!(true) {
-        return Ok(ContactSave::Failed("không thấy mục \"Người liên hệ mới\"".into()));
-    }
-    cdp.click(item["x"].as_f64().unwrap_or(0.0), item["y"].as_f64().unwrap_or(0.0))?;
+    // bảng "Đoạn chat mới" trượt ra: chờ mục đứng yên rồi mới bấm, biểu mẫu chưa mở thì bấm lại
     let mut f = json!({ "open": false });
-    for _ in 0..12 {
-        std::thread::sleep(Duration::from_millis(250));
-        f = cdp.eval_json(CONTACT_FORM_JS)?;
+    for _ in 0..3 {
+        let Some((x, y)) = stable_pos(cdp, NEW_CONTACT_ITEM_JS, 12)? else { break };
+        cdp.click(x, y)?;
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(250));
+            f = cdp.eval_json(CONTACT_FORM_JS)?;
+            if f["open"] == json!(true) {
+                break;
+            }
+        }
         if f["open"] == json!(true) {
             break;
         }
@@ -622,28 +673,37 @@ fn save_contact_inner(cdp: &mut Cdp, name: &str, intl: &str) -> Result<ContactSa
     if f["open"] != json!(true) {
         return Ok(ContactSave::Failed("không mở được biểu mẫu người liên hệ mới".into()));
     }
-    if f["phone"].is_null() {
-        if let Some((x, y)) = at(&f, "addPhone") {
-            cdp.click(x, y)?;
-            std::thread::sleep(Duration::from_millis(700));
+    // ô số điện thoại chưa có: bấm "Thêm số điện thoại" (chờ nút đứng yên, chưa ra ô thì bấm lại)
+    for _ in 0..3 {
+        if !f["phone"].is_null() {
+            break;
+        }
+        let Some((x, y)) = stable_pos(cdp, ADD_PHONE_BTN_JS, 10)? else { break };
+        cdp.click(x, y)?;
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(250));
             f = cdp.eval_json(CONTACT_FORM_JS)?;
+            if !f["phone"].is_null() {
+                break;
+            }
         }
     }
-    let (Some(first), Some(phone)) = (at(&f, "first"), at(&f, "phone")) else {
+    if f["first"].is_null() || f["phone"].is_null() {
         return Ok(ContactSave::Failed("biểu mẫu người liên hệ thiếu ô tên / số điện thoại".into()));
-    };
+    }
     if !f["country"].as_str().unwrap_or("").contains("+84") {
         return Ok(ContactSave::Failed(format!("quốc gia mặc định của biểu mẫu không phải +84 ({})", f["country"].as_str().unwrap_or("?"))));
     }
-    cdp.click(first.0, first.1)?;
-    std::thread::sleep(Duration::from_millis(200));
-    cdp.clear_focused()?;
-    cdp.insert_text(name)?;
-    std::thread::sleep(Duration::from_millis(300));
-    cdp.click(phone.0, phone.1)?;
-    std::thread::sleep(Duration::from_millis(200));
-    cdp.clear_focused()?;
-    cdp.insert_text(national)?;
+    if !fill_field(cdp, "first", name)? {
+        return Ok(ContactSave::Failed("không đặt được con trỏ vào ô Tên".into()));
+    }
+    if !fill_field(cdp, "phone", national)? {
+        return Ok(ContactSave::Failed("không đặt được con trỏ vào ô Số điện thoại".into()));
+    }
+    let f = cdp.eval_json(CONTACT_FORM_JS)?;
+    if f["firstVal"].as_str().unwrap_or("").trim() != name.trim() {
+        return Ok(ContactSave::Failed(format!("ô Tên nhận sai chữ (\"{}\")", f["firstVal"].as_str().unwrap_or(""))));
+    }
     // WhatsApp tra số (vài giây): "đang sử dụng WhatsApp" -> lưu; "chưa sử dụng WhatsApp" -> không có WhatsApp
     let mut last = String::new();
     for _ in 0..30 {
@@ -661,15 +721,18 @@ fn save_contact_inner(cdp: &mut Cdp, name: &str, intl: &str) -> Result<ContactSa
             return Ok(ContactSave::Exists);
         }
         if says_on_whatsapp(&text) {
-            let Some((x, y)) = at(&f, "save") else {
+            if at(&f, "save").is_none() {
                 return Ok(ContactSave::Failed("không thấy nút Lưu người liên hệ".into()));
-            };
-            std::thread::sleep(Duration::from_millis(400));
-            cdp.click(x, y)?;
-            for _ in 0..20 {
-                std::thread::sleep(Duration::from_millis(300));
-                if cdp.eval_json(CONTACT_FORM_JS)?["open"] != json!(true) {
-                    return Ok(ContactSave::Saved);
+            }
+            // bấm Lưu (chờ nút đứng yên); biểu mẫu chưa đóng thì bấm lại
+            for _ in 0..3 {
+                let Some((x, y)) = stable_pos(cdp, SAVE_BTN_JS, 10)? else { break };
+                cdp.click(x, y)?;
+                for _ in 0..12 {
+                    std::thread::sleep(Duration::from_millis(300));
+                    if cdp.eval_json(CONTACT_FORM_JS)?["open"] != json!(true) {
+                        return Ok(ContactSave::Saved);
+                    }
                 }
             }
             return Ok(ContactSave::Failed("đã bấm Lưu nhưng biểu mẫu chưa đóng".into()));
@@ -695,6 +758,27 @@ fn says_in_contacts(text: &str) -> bool {
 fn says_on_whatsapp(text: &str) -> bool {
     let l = text.to_lowercase();
     l.contains("đang sử dụng whatsapp") || l.contains("is on whatsapp") || l.contains("uses whatsapp")
+}
+
+/// Chờ phần tử do `js` tìm (trả về { ok, x, y }) hiện ra và ĐỨNG YÊN (hai lần đọc cách 200 ms cùng toạ độ) —
+/// bảng / menu của WhatsApp trượt vào, bấm lúc đang trượt thì trượt khỏi chỗ. None = không thấy sau `tries` lần.
+fn stable_pos(cdp: &mut Cdp, js: &str, tries: u32) -> Result<Option<(f64, f64)>, String> {
+    let mut prev: Option<(f64, f64)> = None;
+    for _ in 0..tries {
+        std::thread::sleep(Duration::from_millis(200));
+        let v = cdp.eval_json(js)?;
+        if v["ok"] != json!(true) {
+            prev = None;
+            continue;
+        }
+        let p = (v["x"].as_f64().unwrap_or(0.0), v["y"].as_f64().unwrap_or(0.0));
+        if prev.map_or(false, |q: (f64, f64)| (q.0 - p.0).abs() < 1.0 && (q.1 - p.1).abs() < 1.0) {
+            std::thread::sleep(Duration::from_millis(150));
+            return Ok(Some(p));
+        }
+        prev = Some(p);
+    }
+    Ok(None)
 }
 
 /// Số trong Danh sách SĐT (dạng 0901234567) -> dạng quốc tế cho WhatsApp (84901234567).

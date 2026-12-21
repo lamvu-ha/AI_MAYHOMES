@@ -378,7 +378,8 @@ unsafe fn toggle_run(hwnd: HWND) {
     let q = if wa {
         let content = if camp.message_style == campaign::STYLE_TEMPLATE {
             let n = campaign::wa_template_messages(&camp.goal, "").len();
-            if n > 1 { format!("gửi nguyên bài mẫu ({n} tin, tách bằng dòng ---), thay [name] bằng tên khách") } else { "gửi nguyên bài mẫu, thay [name] bằng tên khách".to_string() }
+            let base = if n > 1 { format!("gửi nguyên bài mẫu ({n} tin, tách bằng dòng ---)") } else { "gửi nguyên bài mẫu".to_string() };
+            format!("{base} + một câu chốt cuối đổi theo từng khách ({} câu xoay vòng)", campaign::WA_CLOSINGS.len())
         } else {
             "AI viết riêng cho từng người theo dự án / mục tiêu đã chọn".to_string()
         };
@@ -490,7 +491,9 @@ unsafe fn start_preview(hwnd: HWND) {
     // WhatsApp + gửi nguyên bài mẫu: không cần AI, hiện đúng các tin sẽ gửi
     let wa = DLG.with(|dd| dd.borrow().as_ref().map(|d| campaign::is_wa_account(&d.accounts[d.cur].0)).unwrap_or(false));
     if wa && camp.message_style == campaign::STYLE_TEMPLATE {
+        let acc = DLG.with(|dd| dd.borrow().as_ref().map(|d| d.accounts[d.cur].0.clone())).unwrap_or_default();
         let m = campaign::wa_template_messages(&camp.goal, &name);
+        let m = if m.is_empty() { m } else { campaign::wa_with_closing(m, campaign::wa_closing(&acc, campaign::run(&acc).total)) };
         let t = if m.is_empty() {
             "Chưa có bài mẫu: dán nội dung vào ô \"Mục tiêu & lời giới thiệu thêm\".".to_string()
         } else {
@@ -499,6 +502,7 @@ unsafe fn start_preview(hwnd: HWND) {
                 .map(|(i, x)| format!("Tin {} ({} ký tự):\n{x}", i + 1, x.chars().count()))
                 .collect::<Vec<_>>()
                 .join("\n\n")
+                + "\n\n(Câu chốt cuối tin đổi lần lượt theo từng khách — xem thử lại để thấy câu khác sau mỗi người đã nhắn.)"
         };
         set_text(result, &t);
         return;

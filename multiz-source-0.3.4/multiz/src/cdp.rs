@@ -132,7 +132,7 @@ impl Cdp {
                 json!({ "type": t, "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1 }),
             )?;
         }
-        let ev = self.wait_event("Page.fileChooserOpened", Duration::from_secs(6)).map_err(|_| "Zalo không mở ô chọn ảnh")?;
+        let ev = self.wait_event("Page.fileChooserOpened", Duration::from_secs(6)).map_err(|_| "trang không mở ô chọn ảnh")?;
         let node = ev["params"]["backendNodeId"].as_i64().ok_or("ô chọn ảnh không có backendNodeId")?;
         self.call("DOM.setFileInputFiles", json!({ "files": files, "backendNodeId": node })).map(|_| ())
     }

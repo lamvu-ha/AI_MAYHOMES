@@ -764,6 +764,46 @@ pub fn wa_template_messages(template: &str, name: &str) -> Vec<String> {
     out
 }
 
+/// Câu chốt cuối tin chào hàng WhatsApp: bài mẫu giữ nguyên, chỉ câu cuối đổi giữa các lần nhắn (tin gửi hàng loạt
+/// giống hệt nhau dễ bị WhatsApp coi là spam). Câu chung cho mọi dự án, không nêu số liệu.
+pub const WA_CLOSINGS: [&str; 12] = [
+    "Anh/chị đang quan tâm loại căn nào để em gửi mặt bằng và bảng giá chi tiết ạ?",
+    "Anh/chị cần em gửi thêm mặt bằng hay chính sách chi tiết không ạ?",
+    "Nếu anh/chị quan tâm, em gửi ngay bảng giá và mặt bằng chi tiết ạ.",
+    "Anh/chị tìm hiểu để ở hay đầu tư ạ? Em tư vấn căn phù hợp cho mình nhé.",
+    "Anh/chị cần thông tin chi tiết loại căn nào cứ nhắn em, em gửi ngay ạ.",
+    "Anh/chị tiện trao đổi lúc nào để em tư vấn kỹ hơn ạ?",
+    "Anh/chị xem qua, cần thêm thông tin gì cứ nhắn em nhé.",
+    "Anh/chị đang cân nhắc căn mấy phòng ngủ ạ? Em gửi mặt bằng và giá phù hợp nhé.",
+    "Em gửi anh/chị bảng giá và tiến độ thanh toán chi tiết nhé?",
+    "Anh/chị muốn em gọi tư vấn nhanh hay gửi thông tin qua đây ạ?",
+    "Anh/chị thấy căn nào phù hợp, em gửi giá và vị trí cụ thể ngay ạ.",
+    "Anh/chị có cần em gửi thêm hình ảnh thực tế và mặt bằng dự án không ạ?",
+];
+
+/// Câu chốt cho tin thứ `n` (đếm số người đã nhắn) của tài khoản `acc`: xoay vòng hết danh sách, hai tin liền nhau
+/// luôn khác câu; mỗi tài khoản bắt đầu ở một câu khác nhau (nhiều tài khoản cùng chạy không nhắn giống nhau).
+pub fn wa_closing(acc: &str, n: u32) -> &'static str {
+    let offset = acc.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
+    WA_CLOSINGS[(offset.wrapping_add(n) as usize) % WA_CLOSINGS.len()]
+}
+
+/// Thêm câu chốt vào cuối tin cuối cùng (cách một dòng trống).
+pub fn wa_with_closing(mut msgs: Vec<String>, closing: &str) -> Vec<String> {
+    let closing = closing.trim();
+    if closing.is_empty() {
+        return msgs;
+    }
+    match msgs.last_mut() {
+        Some(last) => {
+            last.push_str("\n\n");
+            last.push_str(closing);
+        }
+        None => msgs.push(closing.to_string()),
+    }
+    msgs
+}
+
 /// WhatsApp khóa số rất nhanh khi một số nhắn hàng loạt cho người lạ: nghỉ TỐI THIỂU giữa 2 người (phút).
 pub const WA_DELAY_MIN: u32 = 30;
 /// Mặc định cho tài khoản WhatsApp chưa thiết lập chiến dịch.
@@ -1584,6 +1624,22 @@ mod tests {
         // không có dòng --- -> một tin, giữ nguyên dòng trống bên trong
         assert_eq!(wa_template_messages("a\n\nb", "X").len(), 1);
         assert!(wa_template_messages("  \n---\n ", "X").is_empty());
+    }
+
+    #[test]
+    fn wa_closing_varies() {
+        // hai người liền nhau luôn khác câu chốt; đi hết vòng mới lặp lại
+        for acc in ["acc1a24ad71c5b", "x"] {
+            let seen: Vec<&str> = (0..WA_CLOSINGS.len() as u32).map(|n| wa_closing(acc, n)).collect();
+            assert_eq!(seen.iter().collect::<std::collections::HashSet<_>>().len(), WA_CLOSINGS.len());
+            assert_eq!(wa_closing(acc, 0), wa_closing(acc, WA_CLOSINGS.len() as u32));
+        }
+        let tpl = "🏙️ METRONAS THỦ THIÊM\n❗️CK gói VIP 3%, lãi suất gói VIP 7%.\n";
+        let m = wa_with_closing(wa_template_messages(tpl, "An"), "Anh/chị cần thêm thông tin gì ạ?");
+        assert_eq!(m, vec!["🏙️ METRONAS THỦ THIÊM\n❗️CK gói VIP 3%, lãi suất gói VIP 7%.\n\nAnh/chị cần thêm thông tin gì ạ?".to_string()]);
+        // nhiều tin: câu chốt vào tin cuối
+        let m = wa_with_closing(wa_template_messages("a\n---\nb", ""), "C");
+        assert_eq!(m, vec!["a".to_string(), "b\n\nC".to_string()]);
     }
 
     #[test]
