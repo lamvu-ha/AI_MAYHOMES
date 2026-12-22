@@ -35,7 +35,10 @@ fn call(f: &str, arg: &impl serde::Serialize) -> String {
 }
 
 /// Trạng thái trang: đã đăng nhập (thấy danh sách hội thoại) hay đang ở màn hình mã QR.
-const STATE_JS: &str = wa_js!(r#"return JSON.stringify({ logged: !!pane, title: document.title });"#);
+const STATE_JS: &str = wa_js!(r#"
+  // màn hình mã QR / đăng nhập bằng số; không có mã và chưa có danh sách chat = trang đang tải
+  const qr = !pane && !!document.querySelector('canvas[aria-label], [data-ref] canvas, [data-testid="qrcode"]');
+  return JSON.stringify({ logged: !!pane, qr, text: qr ? clean(document.body.innerText).slice(0, 200) : '' });"#);
 
 /// Danh sách hội thoại + hội thoại đang mở + ô nhập có chữ không (cùng định dạng SCAN_JS của Zalo).
 pub const SCAN_JS: &str = wa_js!(
@@ -427,10 +430,106 @@ pub enum PhoneOpen {
     Timeout(String),
 }
 
+/// Ô tìm kiếm của bảng "Đoạn chat mới" đang được đặt con trỏ chưa.
+const NEW_CHAT_SEARCH_JS: &str = wa_js!(
+    r#"
+  const a = document.activeElement;
+  return JSON.stringify({ ok: !!a && a.matches('input, [contenteditable="true"]') && !a.closest('#side') && !a.closest('#main') });
+"#
+);
+
+/// Các người liên hệ đang hiện trong bảng "Đoạn chat mới" (tên + toạ độ).
+const NEW_CHAT_ROWS_JS: &str = wa_js!(
+    r#"
+  const found = [...document.querySelectorAll('[role="listitem"]')].filter(e => vis(e) && !e.closest('#side') && !e.closest('#main') && e.querySelector('span[title]'));
+  return JSON.stringify(found.map(e => ({ name: rowName(e), ...center(e) })));
+"#
+);
+
+/// Tên trong danh bạ có đúng số điện thoại này không (app lưu dạng "tên + số"; tên chưa lưu là "+84 90 123 45 67").
+fn name_has_phone(name: &str, intl: &str) -> bool {
+    let d: String = name.chars().filter(|c| c.is_ascii_digit()).collect();
+    intl.len() >= 9 && d.ends_with(&intl[intl.len() - intl.len().min(9)..])
+}
+
+/// Mở hội thoại theo số ngay trong trang (Đoạn chat mới → gõ số → bấm người liên hệ), không tải lại trang.
+/// `None`: không thấy đúng MỘT người có số này trong tên — không mở gì.
+fn open_phone_in_page(cdp: &mut Cdp, intl: &str) -> Result<Option<String>, String> {
+    if cdp.eval_json(STATE_JS)?["logged"] != json!(true) {
+        return Ok(None);
+    }
+    close_side_panel(cdp); // bảng còn mở từ trước che nút "Đoạn chat mới"
+    let r = open_phone_in_page_inner(cdp, intl);
+    if !matches!(r, Ok(Some(_))) {
+        close_side_panel(cdp);
+    }
+    r
+}
+
+/// Đóng bảng đang mở ở cột trái (Đoạn chat mới…), quay lại danh sách chat.
+fn close_side_panel(cdp: &mut Cdp) {
+    for _ in 0..2 {
+        let Ok(b) = cdp.eval_json(SIDE_BACK_JS) else { return };
+        if b["ok"] != json!(true) {
+            return;
+        }
+        let _ = cdp.click(b["x"].as_f64().unwrap_or(0.0), b["y"].as_f64().unwrap_or(0.0));
+        std::thread::sleep(Duration::from_millis(600));
+    }
+}
+
+fn open_phone_in_page_inner(cdp: &mut Cdp, intl: &str) -> Result<Option<String>, String> {
+    let b = cdp.eval_json(NEW_CHAT_BTN_JS)?;
+    if b["ok"] != json!(true) {
+        return Ok(None);
+    }
+    cdp.click(b["x"].as_f64().unwrap_or(0.0), b["y"].as_f64().unwrap_or(0.0))?;
+    let mut focused = false;
+    for _ in 0..12 {
+        std::thread::sleep(Duration::from_millis(250));
+        if cdp.eval_json(NEW_CHAT_SEARCH_JS)?["ok"] == json!(true) {
+            focused = true;
+            break;
+        }
+    }
+    let mut opened = None;
+    if focused {
+        std::thread::sleep(Duration::from_millis(400));
+        cdp.insert_text(&format!("+{intl}"))?;
+        for _ in 0..12 {
+            std::thread::sleep(Duration::from_millis(500));
+            let rows = cdp.eval_json(NEW_CHAT_ROWS_JS)?;
+            let hit: Vec<&Value> =
+                rows.as_array().map(|a| a.iter().filter(|r| name_has_phone(r["name"].as_str().unwrap_or(""), intl)).collect()).unwrap_or_default();
+            if let [r] = hit[..] {
+                let name = r["name"].as_str().unwrap_or("").to_string();
+                cdp.click(r["x"].as_f64().unwrap_or(0.0), r["y"].as_f64().unwrap_or(0.0))?;
+                if wait_open(cdp, &name, 8)? {
+                    opened = Some(name);
+                }
+                break;
+            }
+        }
+    }
+    Ok(opened)
+}
+
+/// Mở hội thoại với một số: người đã có trong danh bạ thì mở ngay trong trang; không được mới dùng đường dẫn tải lại
+/// trang. Tải lại trang cho từng khách làm WhatsApp phải kết nối lại liên tục.
+pub fn open_phone(cdp: &mut Cdp, intl: &str) -> Result<PhoneOpen, String> {
+    let why = match open_phone_in_page(cdp, intl) {
+        Ok(Some(name)) => return Ok(PhoneOpen::Open(name)),
+        Ok(None) => "không thấy trong danh bạ".to_string(),
+        Err(e) => e,
+    };
+    log(&format!("WhatsApp: không mở được +{intl} trong trang ({why}), dùng đường dẫn (tải lại trang)"));
+    open_phone_link(cdp, intl)
+}
+
 /// Mở hội thoại với một số bất kỳ (kể cả chưa từng nhắn) bằng đường dẫn chính thức "Click to chat" của WhatsApp:
 /// web.whatsapp.com/send?phone=<số quốc tế>. Trang WhatsApp Web tải lại rồi tự mở hội thoại với số đó.
 /// `intl`: chỉ gồm chữ số, có mã nước (vd 84901234567).
-pub fn open_phone(cdp: &mut Cdp, intl: &str) -> Result<PhoneOpen, String> {
+fn open_phone_link(cdp: &mut Cdp, intl: &str) -> Result<PhoneOpen, String> {
     let _ = cdp.eval_json("(() => { window.__mlcNav = 1; return '{}'; })()");
     cdp.navigate(&format!("https://web.whatsapp.com/send?phone={intl}"))?;
     std::thread::sleep(Duration::from_secs(3));
@@ -953,7 +1052,17 @@ fn note(t: &Target, state: &str, msg: &str) {
 pub fn ready(cdp: &mut Cdp, t: &Target) -> Result<bool, String> {
     let v = cdp.eval_json(STATE_JS)?;
     if v["logged"] != json!(true) {
-        note(t, "qr", "chưa đăng nhập — quét mã QR bằng WhatsApp trên điện thoại (Thiết bị đã liên kết)");
+        if v["qr"] != json!(true) {
+            return Ok(false); // trang đang tải, chưa biết
+        }
+        let was_ok = LAST.lock().unwrap().as_ref().and_then(|m| m.get(&t.id)).map_or(false, |s| s == "ok");
+        if was_ok {
+            let text = v["text"].as_str().unwrap_or("");
+            note(t, "qr", &format!("BỊ ĐĂNG XUẤT khi đang chạy — quét lại mã QR. Trang ghi: {text}"));
+            crate::campaign::update_run(&t.id, |r| r.last = "WhatsApp bị đăng xuất — quét lại mã QR, chiến dịch sẽ tự chạy tiếp".into());
+        } else {
+            note(t, "qr", "chưa đăng nhập — quét mã QR bằng WhatsApp trên điện thoại (Thiết bị đã liên kết)");
+        }
         return Ok(false);
     }
     note(t, "ok", "đã đăng nhập, trợ lý AI sẵn sàng");
@@ -1072,6 +1181,15 @@ mod tests {
     }
 
     #[test]
+    fn contact_name_matches_phone() {
+        let f = super::name_has_phone;
+        assert!(f("Minhland thử 0385461891", "84385461891"));
+        assert!(f("+84 385 461 891", "84385461891"));
+        assert!(f("John 13106223663", "13106223663") && f("+46 70 428 37 11", "46704283711"));
+        assert!(!f("Anh Hùng", "84385461891") && !f("Lan 0385461892", "84385461891") && !f("", "84385461891"));
+    }
+
+    #[test]
     fn intl() {
         assert_eq!(super::intl_phone("0901234567"), "84901234567");
         assert_eq!(super::intl_phone("0391110003"), "84391110003");
@@ -1123,6 +1241,12 @@ mod tests {
         let port: u16 = std::env::var("MLC_PORT").unwrap().parse().unwrap();
         let phone = std::env::var("MLC_PHONE").unwrap();
         let mut c = crate::cdp::Cdp::connect(port).unwrap();
+        // MLC_INPAGE=1: chỉ thử cách mở trong trang, không tải lại trang
+        if std::env::var("MLC_INPAGE").is_ok() {
+            println!("TRONG TRANG: {:?}", super::open_phone_in_page(&mut c, &super::intl_phone(&phone)));
+            println!("CÒN BẢNG MỞ: {}", c.eval_json(super::SIDE_BACK_JS).unwrap());
+            return;
+        }
         match super::open_phone(&mut c, &super::intl_phone(&phone)).unwrap() {
             super::PhoneOpen::Open(n) => println!("ĐÃ MỞ: {n}"),
             super::PhoneOpen::Invalid(w) => println!("KHÔNG DÙNG WHATSAPP: {w}"),

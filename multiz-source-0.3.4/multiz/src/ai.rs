@@ -329,6 +329,9 @@ Em: Dạ em có dùng trợ lý để trả lời anh nhanh hơn ạ, còn tư v
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct AccountAi {
+    /// (không lưu) khách chưa viết chữ nào thì nhắn tiếng Anh — tài khoản WhatsApp của chiến dịch tiếng Anh
+    #[serde(skip)]
+    pub default_en: bool,
     pub mode: Mode,
 
     // ---- khi nào trả lời ----
@@ -433,6 +436,7 @@ impl AccountAi {
 impl Default for AccountAi {
     fn default() -> Self {
         AccountAi {
+            default_en: false,
             mode: Mode::Off,
             reply_private: true,
             reply_group_mention: false,

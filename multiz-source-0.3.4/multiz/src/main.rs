@@ -88,6 +88,8 @@ const HSHELL_FLASH_X: usize = 0x8006;
 const NOTIFY_COOLDOWN: Duration = Duration::from_secs(8);
 /// thông điệp nội bộ: trao quyền bàn phím cho cửa sổ Zalo đang chọn
 const WM_APP_FOCUS: u32 = 0x8000 + 20;
+/// `MinhlandChat.exe --quit` gửi tới bản đang chạy: đóng êm mọi tài khoản rồi thoát, không hỏi (dùng khi cài bản mới).
+const WM_APP_QUIT: u32 = 0x8000 + 22;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Act {
@@ -176,6 +178,22 @@ thread_local! {
 }
 
 /// Mượn App an toàn: nếu đang được mượn (gọi lồng), trả về None thay vì panic.
+/// Bảo bản đang chạy (cửa sổ `h`) đóng êm rồi thoát, chờ nó tắt hẳn (tối đa 45 giây).
+unsafe fn quit_running(h: HWND) {
+    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+    if h.is_null() {
+        return;
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(h, &mut pid);
+    let p = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+    PostMessageW(h, WM_APP_QUIT, 0, 0);
+    if !p.is_null() {
+        WaitForSingleObject(p, 45_000);
+        CloseHandle(p);
+    }
+}
+
 fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     APP.with(|a| match a.try_borrow_mut() {
         Ok(mut g) => g.as_mut().map(f),
@@ -418,7 +436,8 @@ impl App {
         log(&format!("Windows sắp tắt / khởi động lại: đóng {} tài khoản đang chạy", self.sessions.len()));
         let ids: Vec<String> = self.sessions.keys().cloned().collect();
         let sessions: Vec<Session> = self.sessions.drain().map(|(_, s)| s).collect();
-        close_sessions(sessions, Duration::from_secs(2));
+        // Windows chỉ cho khoảng 5 giây trước khi coi app là bị treo
+        close_sessions(sessions, Duration::from_millis(4200));
         self.suspended = ids;
         self.cfg.save();
     }
@@ -1188,6 +1207,11 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             request_focus();
             0
         }
+        WM_APP_QUIT => {
+            log("Nhận lệnh --quit: đóng êm các tài khoản rồi thoát");
+            close_all_and_quit();
+            0
+        }
         WM_APP_FOCUS => {
             // chỉ trao bàn phím cho Zalo khi MultiZ đang được dùng và không có hộp thoại mở
             if GetForegroundWindow() == hwnd && IsWindowEnabled(hwnd) != 0 {
@@ -1393,6 +1417,7 @@ fn main() {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let start_in_tray = std::env::args().any(|a| a == "--tray");
+        let quit_only = std::env::args().any(|a| a == "--quit");
 
         // chỉ cho chạy một bản
         let mname = w("Local\\Minhland.Chat.SingleInstance");
@@ -1400,12 +1425,19 @@ fn main() {
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let c = w(MAIN_CLASS);
             let h = FindWindowW(c.as_ptr(), null());
+            if quit_only {
+                quit_running(h);
+                return;
+            }
             if !h.is_null() {
                 ShowWindow(h, SW_SHOW);
                 ShowWindow(h, SW_RESTORE);
                 SetForegroundWindow(h);
             }
             return;
+        }
+        if quit_only {
+            return; // không có bản nào đang chạy
         }
 
         log(&format!("=== {APP_NAME} {APP_VERSION} khởi động ==="));

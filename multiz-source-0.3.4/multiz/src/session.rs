@@ -252,33 +252,54 @@ pub fn close_orphans(profiles: &[PathBuf], wait_ms: u64) -> usize {
     pids.len()
 }
 
-/// Yêu cầu cửa sổ trình duyệt tự đóng (để Chrome lưu phiên đăng nhập, không báo
-/// "Chrome không tắt đúng cách" lần sau).
+/// Thời gian chờ Chrome tự đóng êm trước khi buộc tắt (thường chỉ mất dưới 1 giây).
+pub const CLOSE_WAIT_MS: u64 = 25_000;
+
+/// Yêu cầu trình duyệt tự đóng êm. Quan trọng với WhatsApp: khóa đăng nhập nằm trong localStorage, Chrome chỉ ghi
+/// xuống đĩa sau một lúc — buộc tắt là mất phần chưa ghi và WhatsApp bắt quét lại mã QR.
+/// Lệnh DevTools chạy ở luồng riêng (không chờ); không gọi được thì đóng cửa sổ như bình thường.
 pub fn request_close(s: &Session) {
-    unsafe {
-        if !s.hwnd.is_null() && IsWindow(s.hwnd) != 0 {
-            PostMessageW(s.hwnd, WM_CLOSE, 0, 0);
+    let (port, hwnd) = (s.debug_port, s.hwnd as isize);
+    std::thread::spawn(move || {
+        if port != 0 && crate::cdp::Cdp::close_browser(port).is_ok() {
+            return;
         }
+        let hwnd = hwnd as HWND;
+        unsafe {
+            if !hwnd.is_null() && IsWindow(hwnd) != 0 {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+        }
+    });
+}
+
+/// Nghỉ một nhịp nhưng vẫn nhận tin nhắn các cửa sổ khác gửi thẳng tới luồng này: cửa sổ Chrome nhúng trong app báo
+/// cho cửa sổ cha khi đóng, luồng giao diện đứng im thì Chrome phải chờ và không đóng xong được.
+fn pause_pumping(ms: u64) {
+    unsafe {
+        let mut m: MSG = std::mem::zeroed();
+        PeekMessageW(&mut m, null_mut(), 0, 0, PM_NOREMOVE | (QS_SENDMESSAGE << 16));
     }
+    std::thread::sleep(std::time::Duration::from_millis(ms));
 }
 
 /// Chờ tối đa `ms` mili giây cho mọi tiến trình của phiên thoát.
 pub fn wait_exit(s: &Session, ms: u64) -> bool {
-    let steps = (ms / 100).max(1);
-    for _ in 0..steps {
+    let deadline = Instant::now() + std::time::Duration::from_millis(ms);
+    while Instant::now() < deadline {
         if job_pids(s.job).is_empty() {
             return true;
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        pause_pumping(50);
     }
     job_pids(s.job).is_empty()
 }
 
 pub fn stop(s: &Session) {
     request_close(s);
-    // đóng êm trước, quá 5 giây mới buộc tắt
-    if !wait_exit(s, 5000) {
-        log(&format!("pid={} chưa tự đóng sau 5 giây, buộc tắt", s.pid));
+    // đóng êm trước, quá lâu mới buộc tắt
+    if !wait_exit(s, CLOSE_WAIT_MS) {
+        log(&format!("pid={} chưa tự đóng sau {} giây, buộc tắt", s.pid, CLOSE_WAIT_MS / 1000));
     }
     unsafe {
         TerminateJobObject(s.job, 0);
@@ -416,6 +437,51 @@ pub fn find_browser(user_choice: Option<&str>) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Chrome thật, hồ sơ tạm, nhúng vào cửa sổ của luồng này như trong app: phải đóng êm nhanh, không bị buộc tắt.
+    /// `cargo test embedded_browser_closes -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn embedded_browser_closes_gracefully() {
+        let exe = find_browser(None).expect("chưa cài Chrome/Edge");
+        let dir = std::env::temp_dir().join(format!("mlc-close-test-{}", std::process::id()));
+        unsafe {
+            let cls = w("STATIC");
+            let parent = CreateWindowExW(0, cls.as_ptr(), cls.as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 50, 50, 700, 500, null_mut(), null_mut(), null_mut(), null());
+            let mut all = vec![];
+            for i in 0..3 {
+                let mut s = start(&exe, &dir.join(i.to_string()), "about:blank").unwrap();
+                for _ in 0..100 {
+                    pause_pumping(100);
+                    if let Some(x) = best_window(&s.pids(), false, null_mut()) {
+                        s.hwnd = x.hwnd;
+                        break;
+                    }
+                }
+                assert!(!s.hwnd.is_null());
+                let st = GetWindowLongPtrW(s.hwnd, GWL_STYLE);
+                SetWindowLongPtrW(s.hwnd, GWL_STYLE, (st & !(WS_POPUP as isize)) | WS_CHILD as isize);
+                SetParent(s.hwnd, parent);
+                all.push(s);
+            }
+            pause_pumping(1500);
+            let t = Instant::now();
+            for s in &all {
+                request_close(s);
+            }
+            for s in &all {
+                assert!(wait_exit(s, 10_000), "Chrome không tự đóng êm");
+            }
+            println!("đóng êm {} trình duyệt: {} ms", all.len(), t.elapsed().as_millis());
+            for (i, s) in all.iter().enumerate() {
+                let p = std::fs::read_to_string(browser_data_dir(&dir.join(i.to_string())).join("Default").join("Preferences")).unwrap();
+                assert!(p.contains("\"exit_type\":\"Normal\""), "Chrome ghi nhận tắt không đúng cách");
+                CloseHandle(s.job);
+            }
+            DestroyWindow(parent);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Chạy một Chrome thật với hồ sơ tạm (ngoài app, như Chrome do Windows mở lại sau khi cập nhật):
     /// `holders` phải thấy nó, `close_orphans` phải đóng được. `cargo test orphan -- --ignored`

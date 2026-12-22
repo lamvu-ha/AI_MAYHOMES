@@ -163,6 +163,7 @@ unsafe fn collect(d: &Dlg) -> Result<Campaign, String> {
         } else {
             campaign::LANG_VI.to_string()
         },
+        wa: campaign::is_wa_account(&d.accounts[d.cur].0),
     };
     if c.delay_max < c.delay_min {
         std::mem::swap(&mut c.delay_min, &mut c.delay_max);
@@ -393,17 +394,13 @@ unsafe fn toggle_run(hwnd: HWND) {
         return;
     }
     let q = if wa {
-        let content = if camp.message_style == campaign::STYLE_TEMPLATE {
+        let content = if campaign::template_vietnamese(&camp) {
+            "bài mẫu đang viết tiếng Việt nên AI viết tin TIẾNG ANH ngắn từ nội dung bài mẫu, riêng cho từng người".to_string()
+        } else if camp.message_style == campaign::STYLE_TEMPLATE {
             let n = campaign::wa_template_messages(&camp.goal, "").len();
             let base = if n > 1 { format!("gửi nguyên bài mẫu ({n} tin, tách bằng dòng ---)") } else { "gửi nguyên bài mẫu".to_string() };
-            let lang = if campaign::template_closing_lang(&camp) == campaign::LANG_EN { " tiếng Anh" } else { "" };
-            let warn = if campaign::template_vietnamese(&camp) {
-                "\n   ⚠ Đã chọn nhắn tiếng Anh nhưng bài mẫu đang viết tiếng Việt: tin gửi đi vẫn là tiếng Việt (câu chốt cũng tiếng Việt). \
-                 Muốn nhắn tiếng Anh, dán bài mẫu tiếng Anh vào ô Mục tiêu hoặc chọn kiểu tin do AI viết."
-            } else {
-                ""
-            };
-            format!("{base} + một câu chốt cuối{lang} đổi theo từng khách ({} câu xoay vòng){warn}", campaign::WA_CLOSINGS.len())
+            let lang = if camp.english() { " tiếng Anh" } else { "" };
+            format!("{base} + một câu chốt cuối{lang} đổi theo từng khách ({} câu xoay vòng)", campaign::WA_CLOSINGS.len())
         } else {
             let lang = if camp.english() { "TIẾNG ANH" } else { "tiếng Việt" };
             format!("AI viết riêng cho từng người bằng {lang} theo dự án / mục tiêu đã chọn")
@@ -513,12 +510,13 @@ unsafe fn start_preview(hwnd: HWND) {
             return;
         }
     };
+    let camp = camp.for_send();
     // WhatsApp + gửi nguyên bài mẫu: không cần AI, hiện đúng các tin sẽ gửi
     let wa = DLG.with(|dd| dd.borrow().as_ref().map(|d| campaign::is_wa_account(&d.accounts[d.cur].0)).unwrap_or(false));
     if wa && camp.message_style == campaign::STYLE_TEMPLATE {
         let acc = DLG.with(|dd| dd.borrow().as_ref().map(|d| d.accounts[d.cur].0.clone())).unwrap_or_default();
         let m = campaign::wa_template_messages(&camp.goal, &name);
-        let m = if m.is_empty() { m } else { campaign::wa_with_closing(m, campaign::wa_closing(&acc, campaign::run(&acc).total, campaign::template_closing_lang(&camp))) };
+        let m = if m.is_empty() { m } else { campaign::wa_with_closing(m, campaign::wa_closing(&acc, campaign::run(&acc).total, &camp.language)) };
         let t = if m.is_empty() {
             "Chưa có bài mẫu: dán nội dung vào ô \"Mục tiêu & lời giới thiệu thêm\".".to_string()
         } else {
@@ -528,11 +526,6 @@ unsafe fn start_preview(hwnd: HWND) {
                 .collect::<Vec<_>>()
                 .join("\n\n")
                 + "\n\n(Câu chốt cuối tin đổi lần lượt theo từng khách — xem thử lại để thấy câu khác sau mỗi người đã nhắn.)"
-                + if campaign::template_vietnamese(&camp) {
-                    "\n⚠ Đã chọn nhắn tiếng Anh nhưng bài mẫu đang viết tiếng Việt — dán bài mẫu tiếng Anh, hoặc chọn kiểu tin do AI viết để AI viết tiếng Anh."
-                } else {
-                    ""
-                }
         };
         set_text(result, &t);
         return;
@@ -644,6 +637,10 @@ unsafe extern "system" fn dlg_proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -
                 if let Some(d) = d.borrow().as_ref() {
                     EnableWindow(d.pbtn, 1);
                     let t = match r {
+                        // WhatsApp không có lời mời kết bạn
+                        Some(Ok(dr)) if campaign::is_wa_account(&d.accounts[d.cur].0) => {
+                            format!("Tin nhắn đầu tiên ({} ký tự):\n{}", dr.first_message.chars().count(), dr.first_message)
+                        }
                         Some(Ok(dr)) => format!(
                             "Lời mời kết bạn ({} ký tự):\n{}\n\nTin nhắn đầu tiên ({} ký tự):\n{}",
                             dr.friend_request.chars().count(),

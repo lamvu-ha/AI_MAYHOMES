@@ -21,6 +21,22 @@ pub struct Cdp {
 }
 
 impl Cdp {
+    /// Bảo cả trình duyệt ở cổng `port` tự đóng êm (ghi hết cookie, localStorage, IndexedDB xuống đĩa rồi mới thoát).
+    pub fn close_browser(port: u16) -> Result<(), String> {
+        let (st, body) = http::get(&format!("http://127.0.0.1:{port}/json/version"), Duration::from_secs(2))?;
+        if st != 200 {
+            return Err(format!("DevTools trả về {st}"));
+        }
+        let v: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+        let url = v["webSocketDebuggerUrl"].as_str().ok_or("không có địa chỉ DevTools của trình duyệt")?;
+        let stream = TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let (mut ws, _) = tungstenite::client(url, stream).map_err(|e| format!("WebSocket: {e}"))?;
+        ws.send(Message::text(json!({ "id": 1, "method": "Browser.close" }).to_string())).map_err(|e| e.to_string())?;
+        let _ = ws.read(); // chờ trình duyệt nhận lệnh rồi mới ngắt kết nối
+        Ok(())
+    }
+
     /// Kết nối tới tab chat.zalo.me (hoặc web.whatsapp.com) của Chrome đang nghe ở `port`.
     pub fn connect(port: u16) -> Result<Cdp, String> {
         Self::connect_where(

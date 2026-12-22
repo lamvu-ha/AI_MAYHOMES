@@ -26,6 +26,9 @@ const TEMPLATE_MAX: usize = 4000;
 /// chào mời chuyên nghiệp, cá nhân hóa: AI học cách viết từ kho bài mẫu chào bán (trainingAI), nội dung từ thông tin người gửi dán + dữ liệu dự án
 pub const STYLE_CONSULT: &str = "tu_van_mau";
 const CONSULT_MAX: usize = 1500;
+/// Tin đầu trên WhatsApp (kiểu tư vấn): ngắn vừa phải, đọc hết trong một màn hình điện thoại.
+const WA_FIRST_MAX_VI: usize = 550;
+const WA_FIRST_MAX_EN: usize = 650;
 
 /// Ngôn ngữ AI viết tin chào mời (chiến dịch WhatsApp có thể nhắn khách nước ngoài bằng tiếng Anh).
 pub const LANG_VI: &str = "vi";
@@ -827,19 +830,9 @@ pub fn wa_closing(acc: &str, n: u32, lang: &str) -> &'static str {
     list[(offset.wrapping_add(n) as usize) % list.len()]
 }
 
-/// Ngôn ngữ câu chốt của kiểu "gửi nguyên bài mẫu": theo lựa chọn, trừ khi chọn tiếng Anh mà bài mẫu lại viết tiếng
-/// Việt — khi đó giữ câu chốt tiếng Việt cho cả tin cùng một thứ tiếng.
-pub fn template_closing_lang(c: &Campaign) -> &'static str {
-    if c.english() && !template_vietnamese(c) {
-        LANG_EN
-    } else {
-        LANG_VI
-    }
-}
-
-/// Đã chọn nhắn tiếng Anh nhưng bài mẫu (ô Mục tiêu) viết tiếng Việt.
+/// Kiểu "gửi nguyên bài mẫu", đã chọn nhắn tiếng Anh nhưng bài mẫu (hay một tin trong bài) viết tiếng Việt.
 pub fn template_vietnamese(c: &Campaign) -> bool {
-    c.english() && mostly_vietnamese(&c.goal)
+    c.english() && c.message_style == STYLE_TEMPLATE && wa_template_messages(&c.goal, "").iter().any(|m| mostly_vietnamese(m))
 }
 
 /// Tin chủ yếu là tiếng Việt (nhiều chữ có dấu): dùng để kiểm tra AI có viết đúng tiếng Anh không.
@@ -993,9 +986,21 @@ pub struct Campaign {
     pub hours_to: String,
     /// ngôn ngữ AI viết tin chào mời: LANG_VI (mặc định) | LANG_EN — chọn được cho tài khoản WhatsApp
     pub language: String,
+    /// tài khoản WhatsApp (không lưu; đặt khi đọc cấu hình): tin đầu ngắn, tự giới thiệu vì không có lời mời kết bạn
+    #[serde(skip)]
+    pub wa: bool,
 }
 
 impl Campaign {
+    /// Cấu hình dùng lúc gửi / xem thử: đã chọn tiếng Anh thì tin LUÔN là tiếng Anh — bài mẫu tiếng Việt không gửi
+    /// nguyên mà để AI viết tin tiếng Anh ngắn từ nội dung bài mẫu.
+    pub fn for_send(mut self) -> Campaign {
+        if template_vietnamese(&self) {
+            self.message_style = STYLE_CONSULT.into();
+        }
+        self
+    }
+
     /// AI viết tin chào mời bằng tiếng Anh.
     pub fn english(&self) -> bool {
         self.language == LANG_EN
@@ -1017,6 +1022,7 @@ impl Default for Campaign {
             hours_from: "08:30".into(),
             hours_to: "20:00".into(),
             language: LANG_VI.into(),
+            wa: false,
         }
     }
 }
@@ -1066,7 +1072,8 @@ impl Outreach {
     /// tối thiểu WA_DELAY_MIN phút giữa 2 người.
     pub fn campaign(&self, acc: &str) -> Campaign {
         if is_wa_account(acc) {
-            return self.campaigns.get(acc).cloned().unwrap_or_else(Campaign::wa_default).wa_floor();
+            let c = self.campaigns.get(acc).cloned().unwrap_or_else(Campaign::wa_default).wa_floor();
+            return Campaign { wa: true, ..c };
         }
         self.campaigns.get(acc).cloned().unwrap_or_default()
     }
@@ -1769,11 +1776,19 @@ mod tests {
         assert!(d.english(), "khách WhatsApp mặc định nhắn tiếng Anh");
         // bài mẫu tiếng Anh (tiêu đề có tên dự án tiếng Việt) -> câu chốt tiếng Anh; bài mẫu tiếng Việt -> giữ tiếng Việt
         let en_tpl = Campaign { goal: "🏙️ METRONAS THỦ THIÊM\n❗️1PN (46–63m²)\n---\nHi [name],\nSonKim Land has officially introduced METRONAS today.".into(), ..Campaign::wa_default() };
-        assert_eq!(template_closing_lang(&en_tpl), LANG_EN);
+        assert!(!template_vietnamese(&en_tpl));
+        assert_eq!(en_tpl.clone().for_send().message_style, STYLE_TEMPLATE);
         let vi_tpl = Campaign { goal: "Dạ em chào anh [name], em gửi anh thông tin căn hộ Metronas Thủ Thiêm mới nhất ạ.".into(), ..Campaign::wa_default() };
         assert!(template_vietnamese(&vi_tpl));
-        assert_eq!(template_closing_lang(&vi_tpl), LANG_VI);
-        assert_eq!(template_closing_lang(&Campaign { language: LANG_VI.into(), ..en_tpl.clone() }), LANG_VI);
+        // đã chọn tiếng Anh: bài mẫu tiếng Việt để AI viết lại bằng tiếng Anh; chọn tiếng Việt thì gửi nguyên
+        assert_eq!(vi_tpl.clone().for_send().message_style, STYLE_CONSULT);
+        assert_eq!(Campaign { language: LANG_VI.into(), ..vi_tpl }.for_send().message_style, STYLE_TEMPLATE);
+        // rút ngắn: bỏ dòng giữa, giữ lời chào + câu hỏi
+        let long = format!("Hi An,\n\nI'm Vu.\n\n• {}\n• {}\n• {}\n\nMay I send the plans?", "a".repeat(80), "b".repeat(80), "c".repeat(80));
+        let s = shorten(&long, 220);
+        assert!(s.chars().count() <= 220 && s.starts_with("Hi An,\n\nI'm Vu.") && s.ends_with("May I send the plans?"), "{s}");
+        assert!(s.contains("aaa") && !s.contains("ccc"), "{s}");
+        assert_eq!(shorten("Hi An,\n\nOk?", 220), "Hi An,\n\nOk?");
     }
 
     #[test]
@@ -1827,6 +1842,7 @@ mod tests {
                 .into(),
             project_id: std::env::var("MLC_PROJECT").unwrap_or_default(),
             language: std::env::var("MLC_LANG").unwrap_or_else(|_| LANG_VI.into()),
+            wa: std::env::var("MLC_WA").is_ok(),
             ..Default::default()
         };
         let c = if c.project_id.is_empty() {
@@ -1839,7 +1855,7 @@ mod tests {
             }
         };
         let note = std::env::var("MLC_NOTE").unwrap_or_else(|_| "Khách đăng ký tại sự kiện 30/11".into());
-        let d = write_for(&conn, &c, "Trần Minh Khoa", &note).unwrap();
+        let d = write_for(&conn, &c.for_send(), "Trần Minh Khoa", &note).unwrap();
         println!("FRIEND_REQUEST ({}): {}", d.friend_request.chars().count(), d.friend_request);
         println!("FIRST_MESSAGE ({}):\n{}", d.first_message.chars().count(), d.first_message);
         assert!(d.friend_request.chars().count() <= FRIEND_REQUEST_MAX);
@@ -2012,6 +2028,28 @@ pub fn similarity(a: &str, b: &str) -> f32 {
     x.intersection(&y).count() as f32 / x.union(&y).count() as f32
 }
 
+/// Tin còn dài quá `max` ký tự: bỏ bớt dòng ở giữa (từ dưới lên), luôn giữ lời chào đầu tin và câu hỏi cuối tin.
+fn shorten(text: &str, max: usize) -> String {
+    let mut l: Vec<&str> = text.split('\n').collect();
+    let len = |l: &[&str]| l.iter().map(|x| x.chars().count() + 1).sum::<usize>().saturating_sub(1);
+    while len(&l) > max {
+        let filled: Vec<usize> = (0..l.len()).filter(|&i| !l[i].trim().is_empty()).collect();
+        // dòng đầu có thể chỉ là "Hi An,": giữ cả câu giới thiệu ngay sau đó
+        let head = if filled.first().map_or(false, |&i| l[i].chars().count() < 40) { 2 } else { 1 };
+        if filled.len() <= head + 1 {
+            break;
+        }
+        l.remove(filled[filled.len() - 2]);
+    }
+    let mut out: Vec<&str> = vec![];
+    for x in l {
+        if !(x.trim().is_empty() && out.last().map_or(true, |y| y.trim().is_empty())) {
+            out.push(x);
+        }
+    }
+    out.join("\n").trim().to_string()
+}
+
 /// Nhờ Ollama viết lời mời kết bạn + câu nhắn đầu tiên cho một người (bản xem thử: góc tiếp cận đầu tiên).
 pub fn write_for(conn: &Connection, c: &Campaign, name: &str, note: &str) -> Result<Draft, String> {
     write_varied(conn, c, name, note, 0, &[])
@@ -2031,6 +2069,7 @@ pub fn write_varied(conn: &Connection, c: &Campaign, name: &str, note: &str, var
     if c.message_style == STYLE_TEMPLATE && c.goal.trim().is_empty() {
         return Err("Kiểu \"gửi nguyên bài mẫu\": hãy dán bài mẫu vào ô \"Mục tiêu & lời giới thiệu thêm\".".into());
     }
+    let wa_short = c.wa && consult.is_some();
     let long = full || chat || consult.is_some();
     let brief = project_brief(conn, &c.project_id, &format!("{} {note}", c.goal), long);
     let avoid = if recent.is_empty() {
@@ -2053,6 +2092,7 @@ pub fn write_varied(conn: &Connection, c: &Campaign, name: &str, note: &str, var
     let you0 = if en { "you".to_string() } else { style_s0.split_once(" - ").map(|(_, b)| b.trim()).unwrap_or("anh/chị").to_string() };
     // tiếng Anh dài hơn tiếng Việt khoảng 30% cho cùng nội dung: nới giới hạn để không mất phần kết (lời mời + câu hỏi)
     let consult_max = if en { CONSULT_MAX * 13 / 10 } else { CONSULT_MAX };
+    let wa_max = if en { WA_FIRST_MAX_EN } else { WA_FIRST_MAX_VI };
     let chat_max = if en { FIRST_MAX_CHAT * 13 / 10 } else { FIRST_MAX_CHAT };
     // lời chào mở đầu tin (tiếng Anh: "Hi <tên>,")
     let greet = if en {
@@ -2096,6 +2136,25 @@ pub fn write_varied(conn: &Connection, c: &Campaign, name: &str, note: &str, var
     };
     let first_rule = if template {
         "- first_message: trả về chuỗi rỗng \"\" (tin chính đã có sẵn, hệ thống tự gửi).".to_string()
+    } else if wa_short {
+        format!(
+            "- first_message: tin WhatsApp ĐẦU TIÊN gửi cho người chưa quen, NGẮN GỌN: khoảng {min}–{target} ký tự, TUYỆT ĐỐI không quá {wa_max} \
+             ký tự. Đúng 3 phần, cách nhau MỘT dòng trống:\n\
+             \x20 1. {greet} + 1 câu ngắn: tên người gửi và đang tư vấn dự án nào.\n\
+             \x20 2. 2–3 dòng, mỗi dòng bắt đầu bằng \"• \" và dài tối đa 90 ký tự: chỉ những thông tin ĐẮT GIÁ NHẤT hợp với góc tiếp cận \
+             (vị trí, giá, chính sách…).\n\
+             \x20 3. MỘT câu hỏi ngắn, dễ trả lời.\n\
+             - KHÔNG thêm đoạn phân tích, không liệt kê cả bảng giá, không tiêu đề, không viết HOA cả dòng. Nội dung \"Mục tiêu\" ở trên dù \
+             dài cũng chỉ chọn vài ý chính. Chi tiết để dành khi khách trả lời.\n\
+             - KHÔNG bịa quan hệ hay nhu cầu của người nhận. Pháp lý, lợi nhuận: chỉ ghi đúng như dữ liệu.\n\
+             - {img}\n\
+             - Dữ liệu có nhiều mốc giá/chính sách: dùng mốc MỚI NHẤT, giữ ý \"dự kiến\" nếu dữ liệu ghi dự kiến.\n\
+             - GÓC TIẾP CẬN cho người này: {angle}.{avoid}",
+            min = wa_max / 2,
+            target = wa_max - 150,
+            angle = ANGLES[variant as usize % ANGLES.len()],
+            img = if n_img > 0 { format!("Có {n_img} ảnh tự gửi ngay sau tin này.") } else { "Không có ảnh gửi kèm: KHÔNG nói như đã gửi hình.".to_string() },
+        )
     } else if let Some(examples) = &consult {
         let bullets = if icons.is_empty() {
             "\"• \"".to_string()
@@ -2215,7 +2274,7 @@ pub fn write_varied(conn: &Connection, c: &Campaign, name: &str, note: &str, var
     };
     let lang_rule = if en { EN_RULE } else { "" };
     let sys = format!(
-        "Bạn viết tin nhắn chủ động trên Zalo thay cho người gửi: {sender}.\n\
+        "Bạn viết tin nhắn chủ động trên {app} thay cho người gửi: {sender}.\n\
          Mục tiêu chiến dịch & thông tin thêm của người gửi (được phép dùng):\n{goal}\n{project}\n\
          Xưng hô: người gửi LUÔN tự xưng \"{me}\" (không bao giờ \"tôi\"/\"mình\" nếu không phải \"{me}\"), gọi người nhận là \"{you}\" \
          {you_rule} — ở cả hai đoạn.\n\
@@ -2231,6 +2290,7 @@ pub fn write_varied(conn: &Connection, c: &Campaign, name: &str, note: &str, var
          - Không dùng markdown (không **, không #), {emoji_rule}.\n\
          - Chỉ trả về JSON: {{\"friend_request\": \"...\", \"first_message\": \"...\"}} (xuống dòng trong first_message viết bằng \\n).{lang_rule}",
         // (chat: các tin cách nhau bằng \n\n)
+        app = if c.wa { "WhatsApp" } else { "Zalo" },
         sender = if c.sender.trim().is_empty() { "chuyên viên tư vấn" } else { c.sender.trim() },
         fr = FRIEND_REQUEST_MAX,
     );
@@ -2239,7 +2299,7 @@ pub fn write_varied(conn: &Connection, c: &Campaign, name: &str, note: &str, var
         user.push_str("\n\nNhắc lại: viết friend_request và first_message HOÀN TOÀN bằng TIẾNG ANH.");
     }
     // câu tư vấn của bài mẫu có số ("5–10 năm", "70–80%") là lời khuyên chung, không phải dữ kiện dự án — cho phép
-    let sources = format!("{goal}\n{project}\n{name}\n{note}\n{}\n{}", c.sender, consult.as_ref().map(|m| m.iter().map(|x| x.1.as_str()).collect::<Vec<_>>().join("\n")).unwrap_or_default());
+    let sources = format!("{goal}\n{project}\n{name}\n{note}\n{}\n{}", c.sender, consult.as_ref().filter(|_| !wa_short).map(|m| m.iter().map(|x| x.1.as_str()).collect::<Vec<_>>().join("\n")).unwrap_or_default());
 
     let mut feedback = String::new();
     let mut draft = Draft::default();
@@ -2285,6 +2345,19 @@ pub fn write_varied(conn: &Connection, c: &Campaign, name: &str, note: &str, var
                 continue;
             }
             return Err("AI vẫn viết tiếng Việt dù đã chọn tiếng Anh".into());
+        }
+        if wa_short {
+            let n = draft.first_message.chars().count();
+            if n > wa_max && attempt == 0 {
+                log(&format!("Chiến dịch: tin WhatsApp cho \"{name}\" dài {n} ký tự (tối đa {wa_max}) — viết ngắn lại"));
+                feedback = format!(
+                    "LƯU Ý: bản trước dài {n} ký tự, quá dài. Viết lại NGẮN hơn, tối đa {} ký tự: lời chào, 2–3 dòng thông tin ngắn, một câu hỏi. \
+                     Chỉ dùng số có trong dữ liệu.",
+                    wa_max - 150
+                );
+                continue;
+            }
+            draft.first_message = shorten(&draft.first_message, wa_max);
         }
         let bad = crate::bot::invented_numbers(&format!("{}\n{}", draft.friend_request, draft.first_message), &sources);
         if template {

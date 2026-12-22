@@ -672,7 +672,9 @@ pub(crate) fn close_sessions(sessions: Vec<Session>, wait: Duration) {
     let deadline = Instant::now() + wait;
     for s in &sessions {
         let left = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
-        session::wait_exit(s, left);
+        if !session::wait_exit(s, left) {
+            log(&format!("pid={} chưa tự đóng xong, buộc tắt (phiên đăng nhập có thể không kịp lưu)", s.pid));
+        }
     }
     for s in sessions {
         unsafe {
@@ -687,7 +689,7 @@ pub(crate) fn close_all_and_quit() {
     let h = with_app(|a| {
         unsafe { KillTimer(a.hwnd, TIMER_TICK) };
         let sessions: Vec<Session> = a.sessions.drain().map(|(_, s)| s).collect();
-        close_sessions(sessions, Duration::from_secs(5));
+        close_sessions(sessions, Duration::from_millis(session::CLOSE_WAIT_MS));
         a.cfg.save();
         tray::remove(a.hwnd);
         a.hwnd

@@ -992,8 +992,11 @@ pub fn start(notify_hwnd: isize) {
             states.retain(|id, _| targets.iter().any(|t| &t.id == id));
             PENDING_SENDS.store(states.values().map(|s| s.pending.len()).sum(), Ordering::SeqCst);
             let cfg = AiConfig::load();
+            let accounts = crate::config::Config::load().accounts;
             for t in &targets {
-                let a = cfg.account(&t.id);
+                let mut a = cfg.account(&t.id);
+                // WhatsApp: theo ô "AI nhắn bằng" của chiến dịch (mặc định tiếng Anh)
+                a.default_en = accounts.iter().any(|x| x.id == t.id && x.is_wa()) && crate::campaign::Outreach::load().campaign(&t.id).english();
                 let st = states.entry(t.id.clone()).or_default();
                 // tài khoản tắt AI nhưng có khách đang chăm thì vẫn chạy (chỉ cho các hội thoại đó)
                 if (a.mode == Mode::Off
@@ -2908,7 +2911,7 @@ fn handle(
         fit_replies(&out.reply_messages, a.max_chars, 4, &a.signature)
             .iter()
             .map(|r| {
-                if foreign(&msgs) {
+                if foreign(&msgs, a.default_en) {
                     r.clone() // tin tiếng Anh / ngôn ngữ khác: không sửa cách xưng hô tiếng Việt
                 } else if c.group {
                     fix_address(r, who)
@@ -3555,7 +3558,7 @@ fn lang_of(text: &str) -> Option<&'static str> {
 }
 
 /// Ngôn ngữ khách đang dùng (theo các tin gần nhất của khách có chữ). None = chưa rõ (mặc định tiếng Việt).
-fn customer_lang(msgs: &[Msg]) -> Option<&'static str> {
+fn customer_lang(msgs: &[Msg], default_en: bool) -> Option<&'static str> {
     let lang = |me: bool| {
         let text: Vec<&str> = msgs
             .iter()
@@ -3567,14 +3570,14 @@ fn customer_lang(msgs: &[Msg]) -> Option<&'static str> {
             .collect();
         lang_of(&text.join(" "))
     };
-    // khách chưa nhắn chữ / chỉ nhắn "ok", ảnh…: theo ngôn ngữ mình đã nhắn trước đó (chiến dịch WhatsApp tiếng Anh thì
-    // trả lời, chăm khách tiếp bằng tiếng Anh)
-    lang(false).or_else(|| lang(true))
+    // khách chưa nhắn chữ / chỉ nhắn "ok", ảnh…: WhatsApp mặc định tiếng Anh (kể cả trước đó lỡ chào tiếng Việt);
+    // còn lại theo ngôn ngữ mình đã nhắn
+    lang(false).or_else(|| if default_en { Some("en") } else { lang(true) })
 }
 
 /// Khách nhắn bằng ngôn ngữ khác tiếng Việt.
-fn foreign(msgs: &[Msg]) -> bool {
-    customer_lang(msgs).map_or(false, |l| l != "vi")
+fn foreign(msgs: &[Msg], default_en: bool) -> bool {
+    customer_lang(msgs, default_en).map_or(false, |l| l != "vi")
 }
 
 fn chat_style(a: &AccountAi, c: &Conv, msgs: &[Msg], profile: &Profile, proactive: bool) -> String {
@@ -3584,7 +3587,7 @@ fn chat_style(a: &AccountAi, c: &Conv, msgs: &[Msg], profile: &Profile, proactiv
          KHÔNG hỏi lại điều khách đã trả lời, KHÔNG nói trái với điều bạn đã nói / đã báo giá trước đó, KHÔNG lặp lại câu \
          đã gửi; bám đúng chủ đề khách đang hỏi, không lạc sang chuyện khác.\n",
     );
-    let lang = customer_lang(msgs);
+    let lang = customer_lang(msgs, a.default_en);
     let is_foreign = lang.map_or(false, |l| l != "vi");
     if is_foreign {
         let which = if lang == Some("en") { "tiếng Anh" } else { "một ngôn ngữ khác tiếng Việt" };
@@ -5402,12 +5405,15 @@ mod tests {
         let en = "Hi Khoa, I'd like to share the latest update on The Global City townhouses. Would you like the floor plans?";
         let vi = "Dạ em chào anh Khoa, em gửi anh thông tin nhà phố The Global City ạ. Anh muốn xem mặt bằng không ạ?";
         // khách chỉ nhắn "ok" / gửi ảnh: theo ngôn ngữ mình đã nhắn
-        assert_eq!(customer_lang(&[m(true, en), m(false, "ok")]), Some("en"));
-        assert_eq!(customer_lang(&[m(true, vi), m(false, "ok")]), Some("vi"));
+        assert_eq!(customer_lang(&[m(true, en), m(false, "ok")], false), Some("en"));
+        assert_eq!(customer_lang(&[m(true, vi), m(false, "ok")], false), Some("vi"));
+        // WhatsApp: mặc định tiếng Anh dù trước đó lỡ chào tiếng Việt; khách viết tiếng Việt thì vẫn tiếng Việt
+        assert_eq!(customer_lang(&[m(true, vi), m(false, "ok")], true), Some("en"));
+        assert_eq!(customer_lang(&[m(true, vi), m(false, "Cho em xin bảng giá với ạ")], true), Some("vi"));
         // khách đã nhắn chữ thì theo khách
-        assert_eq!(customer_lang(&[m(true, en), m(false, "Cho em xin bảng giá căn 2 phòng ngủ với ạ")]), Some("vi"));
-        assert!(foreign(&[m(true, en)]));
-        assert!(!foreign(&[m(true, vi)]));
+        assert_eq!(customer_lang(&[m(true, en), m(false, "Cho em xin bảng giá căn 2 phòng ngủ với ạ")], false), Some("vi"));
+        assert!(foreign(&[m(true, en)], false));
+        assert!(!foreign(&[m(true, vi)], false));
     }
 
     #[test]

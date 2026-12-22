@@ -243,7 +243,7 @@ pub(super) fn step_wa(cdp: &mut Cdp, t: &Target, conn: &Connection, st: &mut Acc
     if !run.running {
         return Ok(false);
     }
-    let cfg = campaign::Outreach::load().campaign(&t.id);
+    let cfg = campaign::Outreach::load().campaign(&t.id).for_send();
     let day = format!("{:04}-{:02}-{:02}", now.ymd.0, now.ymd.1, now.ymd.2);
     let (f, to) = (hhmm(&cfg.hours_from), hhmm(&cfg.hours_to));
     let in_hours = if f <= to { now.minutes >= f && now.minutes < to } else { now.minutes >= f || now.minutes < to };
@@ -262,7 +262,7 @@ pub(super) fn step_wa(cdp: &mut Cdp, t: &Target, conn: &Connection, st: &mut Acc
     let msgs: Vec<String> = if template {
         // bài mẫu giữ nguyên + câu chốt đổi theo từng người
         let m = campaign::wa_template_messages(&cfg.goal, &c.name);
-        let m = if m.is_empty() { m } else { campaign::wa_with_closing(m, campaign::wa_closing(&t.id, run.total, campaign::template_closing_lang(&cfg))) };
+        let m = if m.is_empty() { m } else { campaign::wa_with_closing(m, campaign::wa_closing(&t.id, run.total, &cfg.language)) };
         if m.is_empty() {
             campaign::update_run(&t.id, |r| {
                 r.running = false;

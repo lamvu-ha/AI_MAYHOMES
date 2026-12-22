@@ -91,6 +91,8 @@ if (-not $NoInstall) {
     $run = Get-Process -Name MinhlandChat -ErrorAction SilentlyContinue | Select-Object -First 1
     $dst = if ($run -and $run.Path) { $run.Path } else { Join-Path $env:LOCALAPPDATA 'Programs\Minhland Chat\MinhlandChat.exe' }
     Copy-Item $dst "$dst.bak-before-$Version" -Force
+    # dong em truoc de Chrome kip luu phien dang nhap (buoc tat lam WhatsApp phai quet lai ma QR); con sot moi buoc tat
+    Start-Process $exe -ArgumentList "--quit" -Wait
     Stop-Process -Name MinhlandChat -Force -ErrorAction SilentlyContinue
     $t = 0
     while ((Get-Process -Name MinhlandChat -ErrorAction SilentlyContinue) -and $t -lt 30) { Start-Sleep -Milliseconds 500; $t++ }
