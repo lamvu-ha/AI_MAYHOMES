@@ -8,6 +8,7 @@
 //! Không đụng vào tài khoản người dùng đang xem, và không làm gì khi ô nhập tin đang có chữ.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -554,6 +555,65 @@ pub fn is_ai_off(a: &AccountAi, conv_name: &str) -> bool {
     a.ignore_chats.iter().any(|x| x.trim().to_lowercase() == n)
 }
 
+// ---------------- tự cập nhật: chỉ thay bản mới khi các vòng nhắn tin đang nghỉ giữa hai lượt ----------------
+
+static UPDATE_HOLD: AtomicBool = AtomicBool::new(false);
+/// số vòng nhắn tin (Zalo, Zalo OA) đang chạy dở một lượt
+static STEPS: AtomicUsize = AtomicUsize::new(0);
+/// tin Zalo / WhatsApp chưa gửi xong (bạn chuyển hội thoại giữa chừng…) — nằm trong bộ nhớ, tắt app là mất
+static PENDING_SENDS: AtomicUsize = AtomicUsize::new(0);
+/// khách Zalo OA đang chờ trả lời
+pub(crate) static OA_WAITING: AtomicUsize = AtomicUsize::new(0);
+
+/// Đang chạy một lượt; nhả khi biến bị hủy.
+pub(crate) struct StepGuard(());
+impl Drop for StepGuard {
+    fn drop(&mut self) {
+        STEPS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Bắt đầu một lượt nhắn tin; None = đang chờ thay bản mới, bỏ qua lượt này.
+pub(crate) fn step_begin() -> Option<StepGuard> {
+    if UPDATE_HOLD.load(Ordering::SeqCst) {
+        return None;
+    }
+    STEPS.fetch_add(1, Ordering::SeqCst);
+    let g = StepGuard(());
+    // tự cập nhật vừa giữ lại đúng lúc này: nhả lượt (g bị hủy) để không chạy song song với việc thay file
+    if UPDATE_HOLD.load(Ordering::SeqCst) {
+        return None;
+    }
+    Some(g)
+}
+
+/// Tự cập nhật: dừng (true) / cho chạy lại (false) các vòng nhắn tin ở giữa hai lượt.
+pub fn hold_for_update(on: bool) {
+    UPDATE_HOLD.store(on, Ordering::SeqCst);
+}
+
+/// Có đang dở việc gì mà tắt app sẽ mất không; Err = lý do phải chờ.
+pub fn busy_for_update() -> Result<(), &'static str> {
+    if STEPS.load(Ordering::SeqCst) > 0 {
+        return Err("đang chạy một lượt nhắn tin");
+    }
+    if PENDING_SENDS.load(Ordering::SeqCst) > 0 {
+        return Err("còn tin chờ gửi nốt");
+    }
+    if OA_WAITING.load(Ordering::SeqCst) > 0 {
+        return Err("khách Zalo OA đang chờ trả lời");
+    }
+    if !crate::ai::ai_idle() {
+        return Err("AI đang soạn tin");
+    }
+    Ok(())
+}
+
+/// Số giây máy không có thao tác chuột / bàn phím.
+pub fn user_idle_secs() -> u64 {
+    idle_secs()
+}
+
 fn shared() -> &'static Mutex<Shared> {
     static S: OnceLock<Mutex<Shared>> = OnceLock::new();
     S.get_or_init(|| Mutex::new(Shared::default()))
@@ -926,8 +986,11 @@ pub fn start(notify_hwnd: isize) {
         let mut states: HashMap<String, AccState> = HashMap::new();
         loop {
             std::thread::sleep(Duration::from_secs(4));
+            // chờ thay bản mới: không bắt đầu lượt nào (giữ suốt các tài khoản của vòng này)
+            let Some(_step) = step_begin() else { continue };
             let targets = shared().lock().map(|s| s.targets.clone()).unwrap_or_default();
             states.retain(|id, _| targets.iter().any(|t| &t.id == id));
+            PENDING_SENDS.store(states.values().map(|s| s.pending.len()).sum(), Ordering::SeqCst);
             let cfg = AiConfig::load();
             for t in &targets {
                 let a = cfg.account(&t.id);
@@ -956,6 +1019,7 @@ pub fn start(notify_hwnd: isize) {
                     }
                 }
             }
+            PENDING_SENDS.store(states.values().map(|s| s.pending.len()).sum(), Ordering::SeqCst);
         }
     });
 }
@@ -5325,6 +5389,23 @@ mod tests {
         assert_eq!(invented_numbers("giá 7\u{202f}tỷ", "giá 5 tỷ"), vec!["7"]);
         // "số là" không phải SOLA
         assert!(projects_in("con số là 5 tỷ", &list).is_empty());
+    }
+
+    #[test]
+    fn update_hold_gate() {
+        // bình thường: được chạy lượt, nhả lượt khi hết phạm vi
+        let g = step_begin();
+        assert!(g.is_some());
+        assert!(busy_for_update().is_err());
+        drop(g);
+        assert_eq!(STEPS.load(Ordering::SeqCst), 0);
+        // đang chờ thay bản mới: không bắt đầu lượt mới, không giữ lượt
+        hold_for_update(true);
+        assert!(step_begin().is_none());
+        assert_eq!(STEPS.load(Ordering::SeqCst), 0);
+        hold_for_update(false);
+        assert!(step_begin().is_some());
+        assert_eq!(STEPS.load(Ordering::SeqCst), 0);
     }
 
     #[test]

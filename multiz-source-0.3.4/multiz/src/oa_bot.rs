@@ -48,8 +48,11 @@ pub fn start(notify_hwnd: isize) {
         let mut states: HashMap<String, (AccState, Poll)> = HashMap::new();
         loop {
             std::thread::sleep(Duration::from_secs(1));
+            // chờ thay bản mới: không bắt đầu lượt nào
+            let Some(_step) = crate::bot::step_begin() else { continue };
             let targets = TARGETS.lock().map(|s| s.clone()).unwrap_or_default();
             states.retain(|id, _| targets.iter().any(|t| &t.id == id));
+            crate::bot::OA_WAITING.store(states.values().map(|(_, p)| p.waiting.len()).sum(), std::sync::atomic::Ordering::SeqCst);
             if targets.is_empty() {
                 continue;
             }
@@ -86,6 +89,7 @@ pub fn start(notify_hwnd: isize) {
                     }
                 }
             }
+            crate::bot::OA_WAITING.store(states.values().map(|(_, p)| p.waiting.len()).sum(), std::sync::atomic::Ordering::SeqCst);
         }
     });
 }

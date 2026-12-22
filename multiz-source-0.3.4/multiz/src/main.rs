@@ -1228,7 +1228,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             0
         }
         update::WM_UPDATE_READY => {
-            update::prompt(hwnd);
+            update::apply_ready();
             0
         }
         bot::WM_BOT_EVENT => {
@@ -1564,6 +1564,9 @@ fn main() {
         bot::start_open_watcher(hwnd as isize);
         wa::start_viewport_keeper();
         update::start(hwnd as isize);
+        if let Some(from) = update::updated_from() {
+            tray::notify(hwnd, APP_NAME, &format!("Đã tự cập nhật lên bản {APP_VERSION} (từ {from})."));
+        }
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {

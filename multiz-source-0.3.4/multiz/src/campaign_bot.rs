@@ -145,6 +145,22 @@ fn my_turn(acc: &str) -> bool {
     }
 }
 
+/// Còn trong thời gian nghỉ giữa 2 người. Lần đầu sau khi mở app thì lấy mốc đã lưu (`RunState::next_at`): app khởi
+/// động lại (tự cập nhật, tắt mở) vẫn nghỉ đủ, không nhắn dồn người kế tiếp.
+fn camp_wait(st: &mut AccState, acc: &str) -> bool {
+    if st.next_camp_at.is_none() {
+        let (at, now) = (campaign::run(acc).next_at, campaign::unix_now());
+        st.next_camp_at = Some(Instant::now() + Duration::from_secs(at.saturating_sub(now)));
+    }
+    st.next_camp_at.map(|x| Instant::now() < x).unwrap_or(false)
+}
+
+/// Nghỉ `secs` giây trước người kế tiếp; lưu mốc vào outreach-run.json (xem `camp_wait`).
+fn pace(st: &mut AccState, acc: &str, secs: u64) {
+    st.next_camp_at = Some(Instant::now() + Duration::from_secs(secs));
+    campaign::update_run(acc, |r| r.next_at = campaign::unix_now() + secs);
+}
+
 /// Bỏ bản viết sẵn (khi bạn sửa cấu hình / bấm chạy lại).
 pub fn reset_draft(acc: &str) {
     draft_set(acc, None);
@@ -284,7 +300,7 @@ pub(super) fn step_wa(cdp: &mut Cdp, t: &Target, conn: &Connection, st: &mut Acc
     }
 
     // 2) Chỉ thao tác khi đến lượt và bạn không đang dùng tài khoản này (mở hội thoại theo số làm trang WhatsApp tải lại)
-    if st.next_camp_at.map(|x| Instant::now() < x).unwrap_or(false) || (t.active && idle_secs() < 120) || !my_turn(&t.id) {
+    if camp_wait(st, &t.id) || (t.active && idle_secs() < 120) || !my_turn(&t.id) {
         return Ok(false);
     }
     let (lo, hi) = (cfg.delay_min.max(1) as u64 * 60, cfg.delay_max.max(cfg.delay_min).max(1) as u64 * 60);
@@ -421,7 +437,7 @@ pub(super) fn step_wa(cdp: &mut Cdp, t: &Target, conn: &Connection, st: &mut Acc
             queue_pending(st, t, hwnd, &conv_id, &name, i.rest, files.clone(), i.partial, String::new(), true, Some(c.phone.clone()), "Chiến dịch", i.fill_failed);
             parts.push("tin đang chờ gửi nốt (bạn chuyển hội thoại giữa chừng hoặc ô nhập chưa nhận đủ chữ)".into());
             finish(Stage::Messaged, parts.join("; "), true);
-            st.next_camp_at = Some(Instant::now() + Duration::from_secs(rnd(lo, hi)));
+            pace(st, &t.id, rnd(lo, hi));
             return Ok(true);
         }
         Ok(_) => parts.push("tin chưa gửi được (còn nằm trong ô nhập)".into()),
@@ -448,7 +464,7 @@ pub(super) fn step_wa(cdp: &mut Cdp, t: &Target, conn: &Connection, st: &mut Acc
         // có thể đã gửi một phần: ghi "Lỗi" để bạn xem lại, không tự gửi lại cho khách này
         finish(Stage::Failed, parts.join("; "), true);
     }
-    st.next_camp_at = Some(Instant::now() + Duration::from_secs(rnd(lo, hi)));
+    pace(st, &t.id, rnd(lo, hi));
     Ok(true)
 }
 
@@ -843,7 +859,7 @@ pub(super) fn step(cdp: &mut Cdp, t: &Target, conn: &Connection, st: &mut AccSta
     //    kiểm tra lại KHÔNG tính vào giới hạn mỗi ngày
     let side_turn = (!st.last_recheck && !st.last_resend) || campaign::pending(&t.id).is_empty();
     if let Some(c) = campaign::rechecks(&t.id, &day).first().cloned().filter(|_| !fr_paused && side_turn) {
-        if st.next_camp_at.map(|x| Instant::now() < x).unwrap_or(false) || (t.active && idle_secs() < 120) || !my_turn(&t.id) {
+        if camp_wait(st, &t.id) || (t.active && idle_secs() < 120) || !my_turn(&t.id) {
             return Ok(false);
         }
         let n = c.progress.get(&t.id).map(|p| campaign::recheck_count(&p.detail)).unwrap_or(0) + 1;
@@ -901,7 +917,7 @@ pub(super) fn step(cdp: &mut Cdp, t: &Target, conn: &Connection, st: &mut AccSta
     // xen kẽ: gửi bù một lời mời rồi tới lượt nhắn một khách mới (hết khách mới thì gửi bù liên tục)
     let resend_turn = !fr_paused && side_turn;
     if let Some(c) = campaign::resends(&t.id).first().cloned().filter(|_| resend_turn) {
-        if st.next_camp_at.map(|x| Instant::now() < x).unwrap_or(false) || (t.active && idle_secs() < 120) || !my_turn(&t.id) {
+        if camp_wait(st, &t.id) || (t.active && idle_secs() < 120) || !my_turn(&t.id) {
             return Ok(false);
         }
         let Some(p) = c.progress.get(&t.id).cloned() else { return Ok(false) };
@@ -955,7 +971,7 @@ pub(super) fn step(cdp: &mut Cdp, t: &Target, conn: &Connection, st: &mut AccSta
             r.last = format!("{} ({}): {note}", c.name, c.phone);
         });
         log(&format!("Chiến dịch [{}]: {} ({}) — {note} · hôm nay {}/{}", t.name, c.name, c.phone, r.done_today, cfg.daily_limit));
-        st.next_camp_at = Some(Instant::now() + Duration::from_secs(wait));
+        pace(st, &t.id, wait);
         st.last_resend = true;
         return Ok(true);
     }
@@ -1049,7 +1065,7 @@ pub(super) fn step(cdp: &mut Cdp, t: &Target, conn: &Connection, st: &mut AccSta
 
     // 2) Chỉ thao tác trang khi đến lượt và bạn không đang dùng tài khoản này; nhiều tài khoản cùng sẵn sàng thì
     //    tài khoản chờ lâu nhất làm trước (nhắn lần lượt giữa các tài khoản)
-    if st.next_camp_at.map(|x| Instant::now() < x).unwrap_or(false) || (t.active && idle_secs() < 120) || !my_turn(&t.id) {
+    if camp_wait(st, &t.id) || (t.active && idle_secs() < 120) || !my_turn(&t.id) {
         return Ok(false);
     }
     let finish = |st: &mut AccState, stage: Stage, detail: String| {
@@ -1067,7 +1083,7 @@ pub(super) fn step(cdp: &mut Cdp, t: &Target, conn: &Connection, st: &mut AccSta
             r.last = format!("{} ({}): {} — {}", c.name, c.phone, stage.label(), detail);
         });
         let (lo, hi) = (cfg.delay_min.max(1) as u64 * 60, cfg.delay_max.max(cfg.delay_min).max(1) as u64 * 60);
-        st.next_camp_at = Some(Instant::now() + Duration::from_secs(rnd(lo, hi)));
+        pace(st, &t.id, rnd(lo, hi));
         log(&format!(
             "Chiến dịch [{}]: {} ({}) — {}: {} · hôm nay {}/{}",
             t.name,

@@ -4,8 +4,10 @@
 //! phát hành trên GitHub (kho `REPO`, chỉ chứa file exe, không có mã nguồn).
 //! Máy dùng app: 2 phút sau khi mở rồi cứ 6 giờ một lần, đọc `latest.json` của bản phát hành mới nhất. Có bản mới hơn
 //! thì tải về, kiểm tra chữ ký (ECDSA P-256; khóa bí mật chỉ nằm ở máy làm app, nên không ai tráo được file giả) và
-//! mã SHA-256, rồi hỏi người dùng. Đồng ý -> đổi tên exe đang chạy thành `.old`, chép bản mới vào đúng chỗ cũ, mở bản
-//! mới và tắt bản cũ. Bản mới gặp lỗi nghiêm trọng trong 3 phút đầu -> tự quay lại bản cũ và không mời bản đó nữa.
+//! mã SHA-256, rồi TỰ cập nhật (không hỏi) khi máy rảnh: không ai thao tác chuột / bàn phím AUTO_IDLE_SECS giây, không
+//! có lượt nhắn tin / AI soạn tin / tin chờ gửi nốt nào đang dở. Lúc đó dừng các vòng nhắn tin ở giữa hai lượt, đổi tên
+//! exe đang chạy thành `.old`, chép bản mới vào đúng chỗ cũ, mở bản mới và tắt bản cũ. Bản mới gặp lỗi nghiêm trọng
+//! trong 3 phút đầu -> tự quay lại bản cũ và không cập nhật lên bản đó nữa.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -20,19 +22,24 @@ use windows_sys::core::PCWSTR;
 use windows_sys::Win32::Foundation::{CloseHandle, HWND};
 use windows_sys::Win32::Security::Cryptography::*;
 use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE};
-use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, PostMessageW, IDYES, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_YESNO};
+use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::https;
-use crate::util::{data_root, log, w};
-use crate::{APP_NAME, APP_VERSION};
+use crate::util::{data_root, log};
+use crate::APP_VERSION;
 
 /// Kho GitHub chứa các bản phát hành, dạng "tên-tài-khoản/tên-kho". Để trống = tắt tự cập nhật.
 pub const REPO: &str = "lamvu-ha/minhland-chat-releases";
 /// Khóa công khai để kiểm tra chữ ký (BCRYPT_ECCPUBLIC_BLOB, base64), tạo bằng `--release-keygen`.
 const PUBKEY: &str = "RUNTMSAAAADu27WfWjB8xQfqCuoDZYq1mzTs70rxgZpDcQZXkuZYwGZ0iiIHvafENNogaS8k46akSlhwdJXmI5vVxF/Exo8N";
 
-/// Báo giao diện: đã tải và kiểm tra xong bản mới, hỏi người dùng.
+/// Báo giao diện: bản mới đã sẵn sàng và máy đang rảnh — thay bản mới ngay (luồng giao diện).
 pub const WM_UPDATE_READY: u32 = 0x8000 + 70;
+
+/// Chỉ tự cập nhật khi không ai thao tác chuột / bàn phím trong chừng này giây (không tắt app ngay trước mặt bạn).
+const AUTO_IDLE_SECS: u64 = 300;
+/// Sau khi dừng các vòng nhắn tin, chờ lượt đang dở xong tối đa chừng này giây; quá thì cho chạy lại, thử lần sau.
+const HOLD_WAIT_SECS: u64 = 120;
 
 /// Thời gian "thử" bản mới: lỗi nghiêm trọng trong khoảng này thì quay lại bản cũ.
 const PROBATION_SECS: u64 = 180;
@@ -48,10 +55,9 @@ pub struct Manifest {
     pub sig: String,
 }
 
-/// Bản mới đã tải và kiểm tra xong, chờ người dùng đồng ý.
+/// Bản mới đã tải và kiểm tra xong, chờ máy rảnh để thay.
 static READY: Mutex<Option<(Manifest, PathBuf)>> = Mutex::new(None);
 static PROBATION: AtomicBool = AtomicBool::new(false);
-static ASKING: AtomicBool = AtomicBool::new(false);
 
 fn dir() -> PathBuf {
     data_root().join("update")
@@ -332,14 +338,19 @@ fn check() -> Result<bool, String> {
     std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
     let path = dir().join(format!("MinhlandChat-{}.exe", m.version.trim()));
     std::fs::write(&path, &data).map_err(|e| format!("lưu bản mới: {e}"))?;
-    log(&format!("Tự cập nhật: đã tải và kiểm tra bản {} ({} KB), chờ bạn đồng ý cập nhật", m.version, data.len() / 1024));
+    log(&format!(
+        "Tự cập nhật: đã tải và kiểm tra bản {} ({} KB) — sẽ tự cập nhật khi máy rảnh (không thao tác {} phút, không có tin đang gửi)",
+        m.version,
+        data.len() / 1024,
+        AUTO_IDLE_SECS / 60
+    ));
     if let Ok(mut r) = READY.lock() {
         *r = Some((m, path));
     }
     Ok(true)
 }
 
-/// Luồng kiểm tra bản mới: 2 phút sau khi mở, rồi cứ 6 giờ một lần.
+/// Luồng kiểm tra bản mới: 2 phút sau khi mở, rồi cứ 6 giờ một lần. Có bản mới thì chờ máy rảnh rồi tự thay.
 pub fn start(hwnd: isize) {
     if REPO.is_empty() || PUBKEY.is_empty() {
         return;
@@ -349,9 +360,7 @@ pub fn start(hwnd: isize) {
         let mut last_err = String::new();
         loop {
             match check() {
-                Ok(true) => unsafe {
-                    PostMessageW(hwnd as HWND, WM_UPDATE_READY, 0, 0);
-                },
+                Ok(true) => wait_and_apply(hwnd),
                 Ok(false) => {}
                 Err(e) => {
                     if e != last_err {
@@ -365,33 +374,72 @@ pub fn start(hwnd: isize) {
     });
 }
 
-fn msgbox(hwnd: HWND, text: &str, flags: u32) -> i32 {
-    let (t, c) = (w(text), w(APP_NAME));
-    unsafe { MessageBoxW(hwnd, t.as_ptr(), c.as_ptr(), flags | MB_SETFOREGROUND) }
+/// Máy đang rảnh để thay bản mới không; Err = lý do phải chờ.
+fn quiet() -> Result<(), String> {
+    let idle = crate::bot::user_idle_secs();
+    if idle < AUTO_IDLE_SECS {
+        return Err(format!("máy đang có người dùng (thao tác cách đây {idle} giây)"));
+    }
+    crate::bot::busy_for_update().map_err(String::from)
 }
 
-/// (Luồng giao diện) Hỏi người dùng có cập nhật không; đồng ý thì thay file và mở lại app.
-pub fn prompt(hwnd: HWND) {
-    if ASKING.swap(true, Ordering::SeqCst) {
+/// Chờ lúc máy rảnh, dừng các vòng nhắn tin ở giữa hai lượt rồi nhờ luồng giao diện thay bản mới. Trả về khi đã nhờ
+/// thay (app sắp tắt) mà sau 10 phút vẫn chạy (thay lỗi) — lần kiểm tra sau thử lại.
+fn wait_and_apply(hwnd: isize) {
+    let mut last_why = String::new();
+    loop {
+        match quiet() {
+            Err(why) => {
+                // ghi lý do khi đổi kiểu (không ghi mỗi phút)
+                let kind = why.split(" (").next().unwrap_or("").to_string();
+                if kind != last_why {
+                    log(&format!("Tự cập nhật: chờ — {why}"));
+                    last_why = kind;
+                }
+                std::thread::sleep(Duration::from_secs(60));
+                continue;
+            }
+            Ok(()) => {}
+        }
+        // dừng các vòng nhắn tin, chờ lượt đang dở (nếu có) xong
+        crate::bot::hold_for_update(true);
+        let mut ok = false;
+        for _ in 0..HOLD_WAIT_SECS {
+            if crate::bot::busy_for_update().is_ok() {
+                ok = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        if !ok || crate::bot::user_idle_secs() < AUTO_IDLE_SECS {
+            crate::bot::hold_for_update(false);
+            std::thread::sleep(Duration::from_secs(60));
+            continue;
+        }
+        unsafe { PostMessageW(hwnd as HWND, WM_UPDATE_READY, 0, 0) };
+        std::thread::sleep(Duration::from_secs(600));
+        // vẫn còn chạy: thay bản mới lỗi (đã ghi log) — cho chạy lại, lần kiểm tra sau thử tiếp
+        crate::bot::hold_for_update(false);
         return;
     }
+}
+
+/// (Luồng giao diện) Thay bản mới đã tải và mở lại app. Lỗi thì ghi log, các vòng nhắn tin chạy tiếp như cũ.
+pub fn apply_ready() {
     let ready = READY.lock().ok().and_then(|r| r.clone());
-    if let Some((m, path)) = ready {
-        let notes = if m.notes.trim().is_empty() { String::new() } else { format!("\n\nCó gì mới:\n{}", m.notes.trim()) };
-        let q = format!(
-            "Có bản {APP_NAME} mới: {} (đang dùng {APP_VERSION}).{notes}\n\n\
-             Cập nhật ngay? App sẽ tắt rồi tự mở lại sau vài giây. Tài khoản Zalo / WhatsApp và dữ liệu giữ nguyên.\n\n\
-             Chọn \"No\" để nhắc lại sau.",
-            m.version
-        );
-        if msgbox(hwnd, &q, MB_YESNO | MB_ICONINFORMATION) == IDYES {
-            if let Err(e) = apply(&path, &m.version) {
-                log(&format!("Tự cập nhật: lỗi — {e}"));
-                msgbox(hwnd, &format!("Chưa cập nhật được: {e}"), MB_OK | MB_ICONWARNING);
-            }
-        }
+    let Some((m, path)) = ready else {
+        crate::bot::hold_for_update(false);
+        return;
+    };
+    if let Err(e) = apply(&path, &m.version) {
+        log(&format!("Tự cập nhật: lỗi — {e}"));
+        crate::bot::hold_for_update(false);
     }
-    ASKING.store(false, Ordering::SeqCst);
+}
+
+/// Bản vừa tự cập nhật lên (mở bằng `--updated-from <bản cũ>`): trả về bản cũ để báo cho bạn biết.
+pub fn updated_from() -> Option<String> {
+    arg_after("--updated-from")
 }
 
 fn apply(new_exe: &Path, version: &str) -> Result<(), String> {

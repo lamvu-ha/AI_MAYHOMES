@@ -642,6 +642,12 @@ impl Drop for AiSlot {
     }
 }
 
+/// AI đang rảnh: không có lượt nào đang chạy hay đang chờ (tự cập nhật chỉ thay bản mới lúc này).
+pub fn ai_idle() -> bool {
+    let q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    q.busy.is_none() && q.waiting.iter().all(|w| w.is_empty())
+}
+
 /// Chờ tới lượt dùng AI. `what` = mô tả ngắn cho nhật ký ("trả lời Lâm Tuấn Vũ", "chiến dịch Aa Duy").
 pub fn ai_slot(prio: Prio, what: &str) -> AiSlot {
     let started = std::time::Instant::now();

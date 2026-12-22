@@ -1109,6 +1109,8 @@ pub struct RunState {
     /// số khách LIÊN TIẾP mà Zalo im lặng khi gửi lời mời (không báo thành công, không báo lỗi): 1 lần = lỗi riêng của
     /// khách (bỏ qua lời mời, đi tiếp); FR_UNKNOWN_MAX lần liên tiếp = tài khoản đang bị Zalo hạn chế (tạm nghỉ)
     pub fr_unknown: u32,
+    /// người kế tiếp sớm nhất (giây unix): giữ thời gian nghỉ giữa 2 người khi app khởi động lại (tự cập nhật)
+    pub next_at: u64,
 }
 
 impl RunState {
