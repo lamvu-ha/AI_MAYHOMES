@@ -1,9 +1,11 @@
 #pragma code_page(65001)
+// VER_MAJOR, VER_MINOR, VER_PATCH, VER_STR: build.rs tạo version.h từ số phiên bản trong Cargo.toml
+#include "version.h"
 1 ICON "app.ico"
 1 24 "app.manifest"
 1 VERSIONINFO
-FILEVERSION 0,4,0,0
-PRODUCTVERSION 0,4,0,0
+FILEVERSION VER_MAJOR,VER_MINOR,VER_PATCH,0
+PRODUCTVERSION VER_MAJOR,VER_MINOR,VER_PATCH,0
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -14,8 +16,8 @@ BEGIN
       VALUE "CompanyName", "Minhland"
       VALUE "FileDescription", "Minhland Chat"
       VALUE "ProductName", "Minhland Chat"
-      VALUE "FileVersion", "0.4.0"
-      VALUE "ProductVersion", "0.4.0"
+      VALUE "FileVersion", VER_STR
+      VALUE "ProductVersion", VER_STR
       VALUE "OriginalFilename", "MinhlandChat.exe"
       VALUE "InternalName", "MinhlandChat"
       VALUE "LegalCopyright", "Based on MultiZ, Copyright (c) 2026 Sudo Software. MIT License"
