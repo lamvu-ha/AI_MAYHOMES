@@ -507,7 +507,7 @@ const CONTACT_FORM_JS: &str = wa_js!(
   if (!first) return JSON.stringify({ open: false });
   const phone = [...document.querySelectorAll('input[aria-label]')].find(e => vis(e) && /^(Số điện thoại|Phone number|Phone)$/i.test(e.getAttribute('aria-label')));
   const addPhone = [...document.querySelectorAll('button, [role="button"]')].find(e => vis(e) && /(Thêm số điện thoại|Add phone number)$/i.test(t(e)));
-  const country = ([...document.querySelectorAll('[aria-label]')].map(e => e.getAttribute('aria-label')).find(a => /^(Quốc gia|Country)/i.test(a)) || '');
+  const country = ([...document.querySelectorAll('[aria-label]')].map(e => e.getAttribute('aria-label')).find(a => /^(Quốc gia|Country):/i.test(a)) || '');
   const save = [...document.querySelectorAll('[aria-label]')].find(e => vis(e) && /^(Lưu người liên hệ|Save contact)$/i.test(e.getAttribute('aria-label')));
   const back = [...document.querySelectorAll('button[aria-label], [role="button"][aria-label]')].find(e => vis(e) && /^(Quay lại|Back)$/i.test(e.getAttribute('aria-label')));
   let box = first;
@@ -633,7 +633,135 @@ const SIDE_BACK_JS: &str = wa_js!(
 "#
 );
 
-/// Lưu số `intl` (84…) vào danh bạ WhatsApp với tên `name` qua "Đoạn chat mới" → "Người liên hệ mới" (bấm / gõ
+/// Ô "Quốc gia" của biểu mẫu người liên hệ (nhãn "Quốc gia: United Kingdom +44"); danh sách quốc gia đang mở không.
+const COUNTRY_FIELD_JS: &str = wa_js!(
+    r#"
+  const el = [...document.querySelectorAll('[aria-label]')].find(e => vis(e) && /^(Quốc gia|Country):/i.test(e.getAttribute('aria-label')));
+  const list = !![...document.querySelectorAll('[role="listbox"]')].find(vis);
+  if (!el) return JSON.stringify({ ok: false, list });
+  return JSON.stringify({ ok: true, ...center(el), label: el.getAttribute('aria-label'), list });
+"#
+);
+
+/// Đưa con trỏ vào ô tìm kiếm của danh sách quốc gia.
+const COUNTRY_SEARCH_JS: &str = wa_js!(
+    r#"
+  const s = [...document.querySelectorAll('[data-testid="search-input"][contenteditable="true"]')].find(vis);
+  if (!s) return JSON.stringify({ ok: false });
+  s.focus();
+  await sleep(100);
+  return JSON.stringify({ ok: document.activeElement === s || s.contains(document.activeElement) });
+"#
+);
+
+/// Các quốc gia đang hiện trong danh sách có mã đúng bằng ARG ("44" -> dòng kết thúc bằng " +44").
+const COUNTRY_OPTIONS_FN: &str = wa_fn!(
+    r#"
+  const lb = [...document.querySelectorAll('[role="listbox"]')].find(vis);
+  if (!lb) return JSON.stringify({ list: false, opts: [] });
+  const opts = [...lb.querySelectorAll('[role="option"]')].filter(vis).map(e => ({ text: clean(e.innerText), ...center(e) }))
+    .filter(o => o.text.endsWith(' +' + ARG));
+  return JSON.stringify({ list: true, opts });
+"#
+);
+
+/// Mã nước có thể của số quốc tế `intl` (chỉ chữ số): mã quốc gia dài 1–3 chữ số và không mã nào là đầu của mã khác,
+/// nên chỉ cần thử lần lượt; mã nào có trong danh sách quốc gia của WhatsApp là đúng.
+fn code_candidates(intl: &str) -> Vec<String> {
+    match intl.chars().next() {
+        Some('1') => vec!["1".into()],
+        Some('7') => vec!["7".into()],
+        _ => (2..=3).filter(|n| intl.len() > n + 4).map(|n| intl[..n].to_string()).collect(),
+    }
+}
+
+/// Từ khóa gõ vào ô tìm quốc gia cho mã `code`. Gõ "1" / "7" ra quá nhiều nước (danh sách chỉ hiện ~17 dòng) nên tìm
+/// theo tên bản địa (dòng nào cũng có tên bản địa, giao diện tiếng Việt hay tiếng Anh đều tìm được).
+fn country_queries(code: &str) -> Vec<String> {
+    match code {
+        "1" => vec!["United States".into(), "Canada".into()],
+        "7" => vec!["Россия".into(), "Қазақстан".into()],
+        c => vec![c.to_string()],
+    }
+}
+
+/// Nước chính của các mã dùng chung (thử trước): +44 Anh trước Jersey / Guernsey, +61 Úc trước đảo Christmas…
+const COUNTRY_PREFER: [&str; 8] = ["United States", "United Kingdom", "Россия", "Australia", "Italia", "Norge", "Suomi", "Maroc"];
+
+/// Mở danh sách quốc gia của biểu mẫu và chọn nước thứ `nth` khớp mã của `intl` (nước chính trước). Ok(Some(mã)) = đã
+/// chọn; Ok(None) = không còn nước nào (đã đóng danh sách).
+fn select_country(cdp: &mut Cdp, intl: &str, nth: usize) -> Result<Option<String>, String> {
+    let Some((x, y)) = stable_pos(cdp, COUNTRY_FIELD_JS, 10)? else { return Ok(None) };
+    cdp.click(x, y)?;
+    let mut open = false;
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(250));
+        if cdp.eval_json(COUNTRY_FIELD_JS)?["list"] == json!(true) {
+            open = true;
+            break;
+        }
+    }
+    if !open {
+        return Ok(None);
+    }
+    let search = |cdp: &mut Cdp, q: &str, code: &str| -> Result<Vec<(String, f64, f64)>, String> {
+        if cdp.eval_json(COUNTRY_SEARCH_JS)?["ok"] != json!(true) {
+            return Ok(vec![]);
+        }
+        cdp.clear_focused()?;
+        cdp.insert_text(q)?;
+        std::thread::sleep(Duration::from_millis(700));
+        let v = cdp.eval_json(&call(COUNTRY_OPTIONS_FN, &code))?;
+        Ok(v["opts"]
+            .as_array()
+            .map(|a| a.iter().map(|o| (o["text"].as_str().unwrap_or("").to_string(), o["x"].as_f64().unwrap_or(0.0), o["y"].as_f64().unwrap_or(0.0))).collect())
+            .unwrap_or_default())
+    };
+    // (từ khóa, dòng quốc gia) của mã đầu tiên tìm thấy
+    let mut found: Vec<(String, String)> = vec![];
+    let mut code = String::new();
+    for c in code_candidates(intl) {
+        for q in country_queries(&c) {
+            for (text, _, _) in search(cdp, &q, &c)? {
+                if !found.iter().any(|(_, t)| *t == text) {
+                    found.push((q.clone(), text));
+                }
+            }
+        }
+        if !found.is_empty() {
+            code = c;
+            break;
+        }
+    }
+    found.sort_by_key(|(_, t)| !COUNTRY_PREFER.iter().any(|p| t.contains(p)));
+    let Some((q, text)) = found.get(nth).cloned() else {
+        let _ = press_escape(cdp);
+        std::thread::sleep(Duration::from_millis(300));
+        return Ok(None);
+    };
+    // tìm lại đúng từ khóa của nước cần chọn rồi bấm vào dòng đó
+    let Some((_, x, y)) = search(cdp, &q, &code)?.into_iter().find(|(t, _, _)| *t == text) else {
+        let _ = press_escape(cdp);
+        return Ok(None);
+    };
+    cdp.click(x, y)?;
+    for _ in 0..8 {
+        std::thread::sleep(Duration::from_millis(250));
+        let v = cdp.eval_json(COUNTRY_FIELD_JS)?;
+        if v["list"] != json!(true) && v["label"].as_str().unwrap_or("").ends_with(&format!("+{code}")) {
+            return Ok(Some(code));
+        }
+    }
+    Ok(None)
+}
+
+/// Câu WhatsApp báo số không đúng với quốc gia đang chọn.
+fn says_invalid_for_country(text: &str) -> bool {
+    let l = text.to_lowercase();
+    l.contains("hợp lệ cho quốc gia") || l.contains("valid phone number")
+}
+
+/// Lưu số `intl` (84…, 44…, 1…) vào danh bạ WhatsApp với tên `name` qua "Đoạn chat mới" → "Người liên hệ mới" (bấm / gõ
 /// bằng chuột, bàn phím thật). Khi nhập số, WhatsApp tự báo số có dùng WhatsApp không — dùng luôn để bỏ qua số
 /// không có WhatsApp mà không phải tải lại trang. Không bật "Đồng bộ với điện thoại".
 pub fn save_contact(cdp: &mut Cdp, name: &str, intl: &str) -> Result<ContactSave, String> {
@@ -643,9 +771,9 @@ pub fn save_contact(cdp: &mut Cdp, name: &str, intl: &str) -> Result<ContactSave
 }
 
 fn save_contact_inner(cdp: &mut Cdp, name: &str, intl: &str) -> Result<ContactSave, String> {
-    let Some(national) = intl.strip_prefix("84").filter(|n| n.len() >= 8) else {
-        return Ok(ContactSave::Failed(format!("chỉ lưu được số Việt Nam (+84), số này: +{intl}")));
-    };
+    if intl.len() < 8 {
+        return Ok(ContactSave::Failed(format!("số quá ngắn: +{intl}")));
+    }
     // bảng "Đoạn chat mới" đang mở sẵn thì dùng luôn
     if cdp.eval_json(NEW_CONTACT_ITEM_JS)?["ok"] != json!(true) {
         let b = cdp.eval_json(NEW_CHAT_BTN_JS)?;
@@ -691,15 +819,34 @@ fn save_contact_inner(cdp: &mut Cdp, name: &str, intl: &str) -> Result<ContactSa
     if f["first"].is_null() || f["phone"].is_null() {
         return Ok(ContactSave::Failed("biểu mẫu người liên hệ thiếu ô tên / số điện thoại".into()));
     }
-    if !f["country"].as_str().unwrap_or("").contains("+84") {
-        return Ok(ContactSave::Failed(format!("quốc gia mặc định của biểu mẫu không phải +84 ({})", f["country"].as_str().unwrap_or("?"))));
-    }
     if !fill_field(cdp, "first", name)? {
         return Ok(ContactSave::Failed("không đặt được con trỏ vào ô Tên".into()));
     }
-    if !fill_field(cdp, "phone", national)? {
-        return Ok(ContactSave::Failed("không đặt được con trỏ vào ô Số điện thoại".into()));
+    // quốc gia: số Việt Nam mà biểu mẫu đang để +84 thì giữ; số khác thì chọn nước theo mã (số không đúng với nước đó
+    // thì thử nước kế tiếp cùng mã, ví dụ +1 Hoa Kỳ rồi Canada)
+    let vn_ready = intl.starts_with("84") && f["country"].as_str().unwrap_or("").ends_with("+84");
+    let mut national = String::new();
+    for nth in 0..4 {
+        let code = if vn_ready && nth == 0 {
+            "84".to_string()
+        } else {
+            match select_country(cdp, intl, nth)? {
+                Some(c) => c,
+                None if nth == 0 => return Ok(ContactSave::Failed(format!("không chọn được quốc gia cho số +{intl}"))),
+                None => return Ok(ContactSave::Failed(format!("WhatsApp báo số +{intl} không hợp lệ với các quốc gia cùng mã"))),
+            }
+        };
+        national = intl[code.len()..].to_string();
+        if !fill_field(cdp, "phone", &national)? {
+            return Ok(ContactSave::Failed("không đặt được con trỏ vào ô Số điện thoại".into()));
+        }
+        std::thread::sleep(Duration::from_millis(800));
+        if !says_invalid_for_country(cdp.eval_json(CONTACT_FORM_JS)?["text"].as_str().unwrap_or("")) {
+            break;
+        }
+        log(&format!("WhatsApp: số +{intl} không hợp lệ với quốc gia đang chọn — thử quốc gia khác cùng mã"));
     }
+    let national = national.as_str();
     let f = cdp.eval_json(CONTACT_FORM_JS)?;
     if f["firstVal"].as_str().unwrap_or("").trim() != name.trim() {
         return Ok(ContactSave::Failed(format!("ô Tên nhận sai chữ (\"{}\")", f["firstVal"].as_str().unwrap_or(""))));
@@ -866,6 +1013,64 @@ pub fn start_viewport_keeper() {
 
 #[cfg(test)]
 mod tests {
+    /// Dò giao diện biểu mẫu "Người liên hệ mới" (KHÔNG lưu, KHÔNG gửi): MLC_STEP = open | eval | close.
+    /// `$env:MLC_PORT="…"; $env:MLC_STEP="eval"; $env:MLC_JS="file.js"; cargo test live_wa_probe -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_wa_probe() {
+        use super::*;
+        let port: u16 = std::env::var("MLC_PORT").unwrap().parse().unwrap();
+        let mut cdp = Cdp::connect(port).unwrap();
+        match std::env::var("MLC_STEP").unwrap_or_default().as_str() {
+            "open" => {
+                if cdp.eval_json(NEW_CONTACT_ITEM_JS).unwrap()["ok"] != json!(true) {
+                    let b = cdp.eval_json(NEW_CHAT_BTN_JS).unwrap();
+                    cdp.click(b["x"].as_f64().unwrap(), b["y"].as_f64().unwrap()).unwrap();
+                }
+                let (x, y) = stable_pos(&mut cdp, NEW_CONTACT_ITEM_JS, 15).unwrap().expect("không thấy mục Người liên hệ mới");
+                cdp.click(x, y).unwrap();
+                std::thread::sleep(Duration::from_millis(1500));
+                let f = cdp.eval_json(CONTACT_FORM_JS).unwrap();
+                if f["phone"].is_null() {
+                    if let Some((x, y)) = stable_pos(&mut cdp, ADD_PHONE_BTN_JS, 10).unwrap() {
+                        cdp.click(x, y).unwrap();
+                        std::thread::sleep(Duration::from_millis(1000));
+                    }
+                }
+                println!("{}", cdp.eval_json(CONTACT_FORM_JS).unwrap());
+            }
+            "eval" => {
+                let body = std::fs::read_to_string(std::env::var("MLC_JS").unwrap()).unwrap();
+                let js = format!("(async () => {{\n{}\n{body}\n}})()", include_str!("wa_pre.js"));
+                println!("{}", cdp.eval_json(&js).unwrap());
+            }
+            "click" => {
+                let x: f64 = std::env::var("MLC_X").unwrap().parse().unwrap();
+                let y: f64 = std::env::var("MLC_Y").unwrap().parse().unwrap();
+                cdp.click(x, y).unwrap();
+            }
+            "type" => cdp.insert_text(&std::env::var("MLC_TEXT").unwrap()).unwrap(),
+            "clear" => cdp.clear_focused().unwrap(),
+            // chọn quốc gia theo số MLC_INTL rồi nhập số (biểu mẫu phải đang mở), in phản hồi của WhatsApp — KHÔNG lưu
+            "country" => {
+                let intl = std::env::var("MLC_INTL").unwrap();
+                for nth in 0..3 {
+                    let code = select_country(&mut cdp, &intl, nth).unwrap();
+                    println!("CHỌN (lần {nth}): {code:?} — {}", cdp.eval_json(COUNTRY_FIELD_JS).unwrap()["label"]);
+                    let Some(code) = code else { break };
+                    assert!(fill_field(&mut cdp, "phone", &intl[code.len()..]).unwrap());
+                    std::thread::sleep(Duration::from_millis(2500));
+                    let text = cdp.eval_json(CONTACT_FORM_JS).unwrap()["text"].as_str().unwrap_or("").to_string();
+                    println!("PHẢN HỒI: {text}");
+                    if !says_invalid_for_country(&text) {
+                        break;
+                    }
+                }
+            }
+            _ => close_contact_form(&mut cdp),
+        }
+    }
+
     #[test]
     fn intl() {
         assert_eq!(super::intl_phone("0901234567"), "84901234567");

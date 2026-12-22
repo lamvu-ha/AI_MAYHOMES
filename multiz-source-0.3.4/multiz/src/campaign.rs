@@ -827,6 +827,21 @@ pub fn wa_closing(acc: &str, n: u32, lang: &str) -> &'static str {
     list[(offset.wrapping_add(n) as usize) % list.len()]
 }
 
+/// Ngôn ngữ câu chốt của kiểu "gửi nguyên bài mẫu": theo lựa chọn, trừ khi chọn tiếng Anh mà bài mẫu lại viết tiếng
+/// Việt — khi đó giữ câu chốt tiếng Việt cho cả tin cùng một thứ tiếng.
+pub fn template_closing_lang(c: &Campaign) -> &'static str {
+    if c.english() && !template_vietnamese(c) {
+        LANG_EN
+    } else {
+        LANG_VI
+    }
+}
+
+/// Đã chọn nhắn tiếng Anh nhưng bài mẫu (ô Mục tiêu) viết tiếng Việt.
+pub fn template_vietnamese(c: &Campaign) -> bool {
+    c.english() && mostly_vietnamese(&c.goal)
+}
+
 /// Tin chủ yếu là tiếng Việt (nhiều chữ có dấu): dùng để kiểm tra AI có viết đúng tiếng Anh không.
 /// Tên dự án / địa danh có dấu lẫn trong tin tiếng Anh chỉ chiếm vài phần trăm số chữ cái.
 pub fn mostly_vietnamese(text: &str) -> bool {
@@ -866,10 +881,12 @@ pub fn is_wa_account(acc: &str) -> bool {
 }
 
 impl Campaign {
-    /// Cấu hình mặc định cho tài khoản WhatsApp: gửi nguyên bài mẫu, 1 người / 30–40 phút, tối đa 20 người/ngày.
+    /// Cấu hình mặc định cho tài khoản WhatsApp: gửi nguyên bài mẫu, nhắn tiếng Anh, 1 người / 30–40 phút, tối đa 20
+    /// người/ngày.
     pub fn wa_default() -> Campaign {
         Campaign {
             message_style: STYLE_TEMPLATE.into(),
+            language: LANG_EN.into(),
             daily_limit: WA_DAILY_LIMIT,
             delay_min: WA_DELAY_MIN,
             delay_max: WA_DELAY_MAX,
@@ -1009,6 +1026,8 @@ impl Default for Campaign {
 pub struct Outreach {
     /// theo id tài khoản Zalo
     pub campaigns: HashMap<String, Campaign>,
+    /// đã chuyển các chiến dịch WhatsApp có sẵn sang nhắn tiếng Anh (làm một lần; sau đó theo lựa chọn của bạn)
+    pub wa_english_done: bool,
 }
 
 impl Outreach {
@@ -1016,7 +1035,23 @@ impl Outreach {
         data_root().join("outreach.json")
     }
     pub fn load() -> Outreach {
-        std::fs::read_to_string(Self::path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+        let mut o: Outreach = std::fs::read_to_string(Self::path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        // khách WhatsApp mặc định nhắn tiếng Anh: chuyển một lần các chiến dịch WhatsApp đã lưu (kể cả đang chạy)
+        if !o.wa_english_done {
+            o.wa_english_done = true;
+            let mut n = 0;
+            for (acc, c) in o.campaigns.iter_mut() {
+                if is_wa_account(acc) && c.language != LANG_EN {
+                    c.language = LANG_EN.into();
+                    n += 1;
+                }
+            }
+            o.save();
+            if n > 0 {
+                log(&format!("Chiến dịch: chuyển {n} chiến dịch WhatsApp sang nhắn tiếng Anh (mặc định cho khách WhatsApp)"));
+            }
+        }
+        o
     }
     pub fn save(&self) {
         let p = Self::path();
@@ -1731,6 +1766,14 @@ mod tests {
         assert_eq!((slow.delay_min, slow.delay_max), (45, 60));
         let d = Campaign::wa_default();
         assert_eq!((d.delay_min, d.delay_max, d.daily_limit, d.message_style.as_str()), (30, 40, 20, STYLE_TEMPLATE));
+        assert!(d.english(), "khách WhatsApp mặc định nhắn tiếng Anh");
+        // bài mẫu tiếng Anh (tiêu đề có tên dự án tiếng Việt) -> câu chốt tiếng Anh; bài mẫu tiếng Việt -> giữ tiếng Việt
+        let en_tpl = Campaign { goal: "🏙️ METRONAS THỦ THIÊM\n❗️1PN (46–63m²)\n---\nHi [name],\nSonKim Land has officially introduced METRONAS today.".into(), ..Campaign::wa_default() };
+        assert_eq!(template_closing_lang(&en_tpl), LANG_EN);
+        let vi_tpl = Campaign { goal: "Dạ em chào anh [name], em gửi anh thông tin căn hộ Metronas Thủ Thiêm mới nhất ạ.".into(), ..Campaign::wa_default() };
+        assert!(template_vietnamese(&vi_tpl));
+        assert_eq!(template_closing_lang(&vi_tpl), LANG_VI);
+        assert_eq!(template_closing_lang(&Campaign { language: LANG_VI.into(), ..en_tpl.clone() }), LANG_VI);
     }
 
     #[test]

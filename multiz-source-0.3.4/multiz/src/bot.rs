@@ -3556,15 +3556,20 @@ fn lang_of(text: &str) -> Option<&'static str> {
 
 /// Ngôn ngữ khách đang dùng (theo các tin gần nhất của khách có chữ). None = chưa rõ (mặc định tiếng Việt).
 fn customer_lang(msgs: &[Msg]) -> Option<&'static str> {
-    let text: Vec<&str> = msgs
-        .iter()
-        .rev()
-        .filter(|m| !m.me)
-        .map(|m| own_text(&m.text))
-        .filter(|t| !t.trim().is_empty() && !t.trim_start().starts_with('['))
-        .take(4)
-        .collect();
-    lang_of(&text.join(" "))
+    let lang = |me: bool| {
+        let text: Vec<&str> = msgs
+            .iter()
+            .rev()
+            .filter(|m| m.me == me)
+            .map(|m| own_text(&m.text))
+            .filter(|t| !t.trim().is_empty() && !t.trim_start().starts_with('['))
+            .take(4)
+            .collect();
+        lang_of(&text.join(" "))
+    };
+    // khách chưa nhắn chữ / chỉ nhắn "ok", ảnh…: theo ngôn ngữ mình đã nhắn trước đó (chiến dịch WhatsApp tiếng Anh thì
+    // trả lời, chăm khách tiếp bằng tiếng Anh)
+    lang(false).or_else(|| lang(true))
 }
 
 /// Khách nhắn bằng ngôn ngữ khác tiếng Việt.
@@ -5389,6 +5394,20 @@ mod tests {
         assert_eq!(invented_numbers("giá 7\u{202f}tỷ", "giá 5 tỷ"), vec!["7"]);
         // "số là" không phải SOLA
         assert!(projects_in("con số là 5 tỷ", &list).is_empty());
+    }
+
+    #[test]
+    fn lang_follows_own_messages() {
+        let m = |me: bool, s: &str| Msg { me, sender: String::new(), text: s.into(), frame: String::new() };
+        let en = "Hi Khoa, I'd like to share the latest update on The Global City townhouses. Would you like the floor plans?";
+        let vi = "Dạ em chào anh Khoa, em gửi anh thông tin nhà phố The Global City ạ. Anh muốn xem mặt bằng không ạ?";
+        // khách chỉ nhắn "ok" / gửi ảnh: theo ngôn ngữ mình đã nhắn
+        assert_eq!(customer_lang(&[m(true, en), m(false, "ok")]), Some("en"));
+        assert_eq!(customer_lang(&[m(true, vi), m(false, "ok")]), Some("vi"));
+        // khách đã nhắn chữ thì theo khách
+        assert_eq!(customer_lang(&[m(true, en), m(false, "Cho em xin bảng giá căn 2 phòng ngủ với ạ")]), Some("vi"));
+        assert!(foreign(&[m(true, en)]));
+        assert!(!foreign(&[m(true, vi)]));
     }
 
     #[test]

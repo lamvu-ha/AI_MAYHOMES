@@ -396,8 +396,14 @@ unsafe fn toggle_run(hwnd: HWND) {
         let content = if camp.message_style == campaign::STYLE_TEMPLATE {
             let n = campaign::wa_template_messages(&camp.goal, "").len();
             let base = if n > 1 { format!("gửi nguyên bài mẫu ({n} tin, tách bằng dòng ---)") } else { "gửi nguyên bài mẫu".to_string() };
-            let lang = if camp.english() { " tiếng Anh" } else { "" };
-            format!("{base} + một câu chốt cuối{lang} đổi theo từng khách ({} câu xoay vòng)", campaign::WA_CLOSINGS.len())
+            let lang = if campaign::template_closing_lang(&camp) == campaign::LANG_EN { " tiếng Anh" } else { "" };
+            let warn = if campaign::template_vietnamese(&camp) {
+                "\n   ⚠ Đã chọn nhắn tiếng Anh nhưng bài mẫu đang viết tiếng Việt: tin gửi đi vẫn là tiếng Việt (câu chốt cũng tiếng Việt). \
+                 Muốn nhắn tiếng Anh, dán bài mẫu tiếng Anh vào ô Mục tiêu hoặc chọn kiểu tin do AI viết."
+            } else {
+                ""
+            };
+            format!("{base} + một câu chốt cuối{lang} đổi theo từng khách ({} câu xoay vòng){warn}", campaign::WA_CLOSINGS.len())
         } else {
             let lang = if camp.english() { "TIẾNG ANH" } else { "tiếng Việt" };
             format!("AI viết riêng cho từng người bằng {lang} theo dự án / mục tiêu đã chọn")
@@ -512,7 +518,7 @@ unsafe fn start_preview(hwnd: HWND) {
     if wa && camp.message_style == campaign::STYLE_TEMPLATE {
         let acc = DLG.with(|dd| dd.borrow().as_ref().map(|d| d.accounts[d.cur].0.clone())).unwrap_or_default();
         let m = campaign::wa_template_messages(&camp.goal, &name);
-        let m = if m.is_empty() { m } else { campaign::wa_with_closing(m, campaign::wa_closing(&acc, campaign::run(&acc).total, &camp.language)) };
+        let m = if m.is_empty() { m } else { campaign::wa_with_closing(m, campaign::wa_closing(&acc, campaign::run(&acc).total, campaign::template_closing_lang(&camp))) };
         let t = if m.is_empty() {
             "Chưa có bài mẫu: dán nội dung vào ô \"Mục tiêu & lời giới thiệu thêm\".".to_string()
         } else {
@@ -522,6 +528,11 @@ unsafe fn start_preview(hwnd: HWND) {
                 .collect::<Vec<_>>()
                 .join("\n\n")
                 + "\n\n(Câu chốt cuối tin đổi lần lượt theo từng khách — xem thử lại để thấy câu khác sau mỗi người đã nhắn.)"
+                + if campaign::template_vietnamese(&camp) {
+                    "\n⚠ Đã chọn nhắn tiếng Anh nhưng bài mẫu đang viết tiếng Việt — dán bài mẫu tiếng Anh, hoặc chọn kiểu tin do AI viết để AI viết tiếng Anh."
+                } else {
+                    ""
+                }
         };
         set_text(result, &t);
         return;

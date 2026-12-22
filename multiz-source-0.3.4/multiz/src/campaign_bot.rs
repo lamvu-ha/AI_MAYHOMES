@@ -262,7 +262,7 @@ pub(super) fn step_wa(cdp: &mut Cdp, t: &Target, conn: &Connection, st: &mut Acc
     let msgs: Vec<String> = if template {
         // bài mẫu giữ nguyên + câu chốt đổi theo từng người
         let m = campaign::wa_template_messages(&cfg.goal, &c.name);
-        let m = if m.is_empty() { m } else { campaign::wa_with_closing(m, campaign::wa_closing(&t.id, run.total, &cfg.language)) };
+        let m = if m.is_empty() { m } else { campaign::wa_with_closing(m, campaign::wa_closing(&t.id, run.total, campaign::template_closing_lang(&cfg))) };
         if m.is_empty() {
             campaign::update_run(&t.id, |r| {
                 r.running = false;
