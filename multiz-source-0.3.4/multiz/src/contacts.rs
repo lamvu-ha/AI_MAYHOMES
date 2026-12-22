@@ -477,6 +477,19 @@ mod tests {
         assert_eq!(normalize_phone("090.123.4567").as_deref(), Some("0901234567"));
         assert_eq!(normalize_phone("0201234567"), None); // không phải đầu số di động
         assert_eq!(normalize_phone("12345"), None);
+        // số nước ngoài (khách WhatsApp): Anh, Thụy Điển, có / không có dấu +
+        assert_eq!(normalize_phone("447858898251").as_deref(), Some("+447858898251"));
+        assert_eq!(normalize_phone("46704283711").as_deref(), Some("+46704283711"));
+        assert_eq!(normalize_phone("+44 7858 898251").as_deref(), Some("+447858898251"));
+        assert_eq!(normalize_phone("0044 7858 898251").as_deref(), Some("+447858898251"));
+        assert_eq!(normalize_phone("+1 (415) 555-0132").as_deref(), Some("+14155550132"));
+        assert_eq!(normalize_phone("0084901234567").as_deref(), Some("0901234567"));
+        // không nhầm: số VN sai độ dài, số ngắn không có mã nước, quá 15 chữ số, +84 sai
+        assert_eq!(normalize_phone("090123456789"), None);
+        assert_eq!(normalize_phone("4412345678"), None);
+        assert_eq!(normalize_phone("4478588982511234"), None);
+        assert_eq!(normalize_phone("+84 12345"), None);
+        assert_eq!(normalize_phone("849012345678"), None);
     }
 
     #[test]
@@ -488,6 +501,10 @@ mod tests {
         assert_eq!(p("1\tPhạm D\t0987654321").as_deref(), Some("Phạm D|0987654321"));
         assert_eq!(p("0388888888").as_deref(), Some("|0388888888"));
         assert_eq!(p("Tên, Số điện thoại"), None);
+        // dán từ Excel: số nước ngoài không có dấu +
+        assert_eq!(p("Stephen Wan Kong Chan\t447858898251").as_deref(), Some("Stephen Wan Kong Chan|+447858898251"));
+        assert_eq!(p("Tran Tom Khac Nghi Wang\t46707713547").as_deref(), Some("Tran Tom Khac Nghi Wang|+46707713547"));
+        assert_eq!(p("Nguyễn Việt Hùng +44 7956 126859").as_deref(), Some("Nguyễn Việt Hùng|+447956126859"));
     }
 
     #[test]
@@ -563,9 +580,29 @@ Mới, 0900000002", "Đợt 2", &[("accA".into(), 1), ("accC".into(), 1)]);
     }
 }
 
-/// Chuẩn hóa số điện thoại Việt Nam về dạng 0xxxxxxxxx (10 số). Trả None nếu không hợp lệ.
+/// Chuẩn hóa số điện thoại: di động Việt Nam -> dạng 0xxxxxxxxx (10 số); số nước ngoài (khách WhatsApp) -> dạng
+/// quốc tế "+<mã nước><số>" ("447858898251" -> "+447858898251"). Trả None nếu không hợp lệ.
+/// Số nước ngoài: có "+" / "00" đứng đầu thì 8–15 chữ số; không có thì phải 11–15 chữ số (đủ dài để chắc là có mã nước,
+/// không nhầm với số Việt Nam bị thiếu / thừa chữ số).
 pub fn normalize_phone(s: &str) -> Option<String> {
-    let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+    let plus = s.trim_start().starts_with('+');
+    let all: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+    // "00" = mã gọi quốc tế ("0044…", "0084…")
+    let (digits, explicit) = match all.strip_prefix("00") {
+        Some(rest) if !plus => (rest.to_string(), true),
+        _ => (all, plus),
+    };
+    if let Some(vn) = normalize_vn(&digits) {
+        return Some(vn);
+    }
+    let n = digits.len();
+    let foreign = !digits.starts_with('0') && !digits.starts_with("84") && if explicit { (8..=15).contains(&n) } else { (11..=15).contains(&n) };
+    foreign.then(|| format!("+{digits}"))
+}
+
+/// Di động Việt Nam -> 0xxxxxxxxx.
+fn normalize_vn(digits: &str) -> Option<String> {
+    let digits = digits.to_string();
     let d = if let Some(rest) = digits.strip_prefix("84") {
         if digits.len() == 11 { format!("0{rest}") } else { digits.clone() }
     } else if digits.len() == 9 && !digits.starts_with('0') {
