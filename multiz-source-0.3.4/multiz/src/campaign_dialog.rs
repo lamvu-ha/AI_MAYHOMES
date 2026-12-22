@@ -41,6 +41,9 @@ const STYLES: [(&str, &str); 5] = [
 /// kết quả "AI viết thử" từ luồng nền
 const WM_PREVIEW_DONE: u32 = 0x8000 + 31;
 
+/// (giá trị lưu, chữ hiện) ngôn ngữ AI viết tin — chỉ hiện với tài khoản WhatsApp
+const LANGS: [(&str, &str); 2] = [(campaign::LANG_VI, "Tiếng Việt"), (campaign::LANG_EN, "English (tiếng Anh)")];
+
 const ADDRESS: [&str; 4] = ["em - anh/chị", "mình - bạn", "tôi - quý khách", "em - quý khách"];
 const CW: i32 = 760;
 const CH: i32 = 840;
@@ -80,6 +83,9 @@ struct Dlg {
     dmax: HWND,
     from: HWND,
     to: HWND,
+    /// "AI nhắn bằng" (chỉ hiện khi đang chọn tài khoản WhatsApp)
+    lang_label: HWND,
+    lang: HWND,
     pname: HWND,
     pnote: HWND,
     pbtn: HWND,
@@ -131,6 +137,11 @@ unsafe fn fill(d: &mut Dlg, c: &Campaign) {
     set_text(d.dmax, &c.delay_max.to_string());
     set_text(d.from, &c.hours_from);
     set_text(d.to, &c.hours_to);
+    let li = LANGS.iter().position(|(v, _)| *v == c.language).unwrap_or(0);
+    SendMessageW(d.lang, CB_SETCURSEL, li, 0);
+    let show = if campaign::is_wa_account(&d.accounts[d.cur].0) { SW_SHOW } else { SW_HIDE };
+    ShowWindow(d.lang_label, show);
+    ShowWindow(d.lang, show);
 }
 
 unsafe fn collect(d: &Dlg) -> Result<Campaign, String> {
@@ -146,6 +157,12 @@ unsafe fn collect(d: &Dlg) -> Result<Campaign, String> {
         delay_max: num(d.dmax, 8, 480).max(1),
         hours_from: get_text(d.from).trim().to_string(),
         hours_to: get_text(d.to).trim().to_string(),
+        // Zalo luôn nhắn tiếng Việt; WhatsApp theo ô "AI nhắn bằng"
+        language: if campaign::is_wa_account(&d.accounts[d.cur].0) {
+            LANGS[(SendMessageW(d.lang, CB_GETCURSEL, 0, 0).max(0) as usize).min(LANGS.len() - 1)].0.to_string()
+        } else {
+            campaign::LANG_VI.to_string()
+        },
     };
     if c.delay_max < c.delay_min {
         std::mem::swap(&mut c.delay_min, &mut c.delay_max);
@@ -379,9 +396,11 @@ unsafe fn toggle_run(hwnd: HWND) {
         let content = if camp.message_style == campaign::STYLE_TEMPLATE {
             let n = campaign::wa_template_messages(&camp.goal, "").len();
             let base = if n > 1 { format!("gửi nguyên bài mẫu ({n} tin, tách bằng dòng ---)") } else { "gửi nguyên bài mẫu".to_string() };
-            format!("{base} + một câu chốt cuối đổi theo từng khách ({} câu xoay vòng)", campaign::WA_CLOSINGS.len())
+            let lang = if camp.english() { " tiếng Anh" } else { "" };
+            format!("{base} + một câu chốt cuối{lang} đổi theo từng khách ({} câu xoay vòng)", campaign::WA_CLOSINGS.len())
         } else {
-            "AI viết riêng cho từng người theo dự án / mục tiêu đã chọn".to_string()
+            let lang = if camp.english() { "TIẾNG ANH" } else { "tiếng Việt" };
+            format!("AI viết riêng cho từng người bằng {lang} theo dự án / mục tiêu đã chọn")
         };
         w(&format!(
             "Bắt đầu chiến dịch WhatsApp cho tài khoản \"{acc_name}\"?\n\n\
@@ -493,7 +512,7 @@ unsafe fn start_preview(hwnd: HWND) {
     if wa && camp.message_style == campaign::STYLE_TEMPLATE {
         let acc = DLG.with(|dd| dd.borrow().as_ref().map(|d| d.accounts[d.cur].0.clone())).unwrap_or_default();
         let m = campaign::wa_template_messages(&camp.goal, &name);
-        let m = if m.is_empty() { m } else { campaign::wa_with_closing(m, campaign::wa_closing(&acc, campaign::run(&acc).total)) };
+        let m = if m.is_empty() { m } else { campaign::wa_with_closing(m, campaign::wa_closing(&acc, campaign::run(&acc).total, &camp.language)) };
         let t = if m.is_empty() {
             "Chưa có bài mẫu: dán nội dung vào ô \"Mục tiêu & lời giới thiệu thêm\".".to_string()
         } else {
@@ -792,6 +811,12 @@ pub fn open(owner: HWND, accounts: Vec<(String, String)>, selected: Option<Strin
         let from = edit(FX, 460, 70);
         label("đến", FX + 80, 460, 36);
         let to = edit(FX + 120, 460, 70);
+        let lang_label = label("AI nhắn bằng", FX + 212, 460, 100);
+        let lang = mk("COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32, FX + 312, 460, FW - 312, 120, 0);
+        for (_, t) in LANGS {
+            let v = w(t);
+            SendMessageW(lang, CB_ADDSTRING, 0, v.as_ptr() as LPARAM);
+        }
 
         label("Xem thử AI viết cho:", LX, 528, LW);
         let pname = edit(FX, 528, 200);
@@ -825,6 +850,8 @@ pub fn open(owner: HWND, accounts: Vec<(String, String)>, selected: Option<Strin
             dmax,
             from,
             to,
+            lang_label,
+            lang,
             pname,
             pnote,
             pbtn,

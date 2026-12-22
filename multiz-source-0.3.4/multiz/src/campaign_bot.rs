@@ -246,7 +246,7 @@ pub(super) fn step_wa(cdp: &mut Cdp, t: &Target, conn: &Connection, st: &mut Acc
     let msgs: Vec<String> = if template {
         // bài mẫu giữ nguyên + câu chốt đổi theo từng người
         let m = campaign::wa_template_messages(&cfg.goal, &c.name);
-        let m = if m.is_empty() { m } else { campaign::wa_with_closing(m, campaign::wa_closing(&t.id, run.total)) };
+        let m = if m.is_empty() { m } else { campaign::wa_with_closing(m, campaign::wa_closing(&t.id, run.total, &cfg.language)) };
         if m.is_empty() {
             campaign::update_run(&t.id, |r| {
                 r.running = false;
@@ -260,7 +260,8 @@ pub(super) fn step_wa(cdp: &mut Cdp, t: &Target, conn: &Connection, st: &mut Acc
         match draft_get(&t.id) {
             Some((p, Some(Ok(d)))) if p == c.phone => {
                 ai_fail_clear(&t.id, &c.phone);
-                let text = campaign::unify_address_guess(&d.first_message);
+                // tiếng Anh không có anh / chị để thống nhất
+                let text = if cfg.english() { d.first_message.clone() } else { campaign::unify_address_guess(&d.first_message) };
                 if cfg.message_style == campaign::STYLE_CHAT { campaign::chat_parts(&text) } else { vec![text] }
             }
             Some((p, None)) if p == c.phone => return Ok(false),
@@ -1401,7 +1402,7 @@ mod alias_tests {
         let tpl = "[THỬ MINHLAND] 🏙️ 𝐌𝐄𝐓𝐑𝐎𝐍𝐀𝐒 𝐓𝐇𝐔 𝐓𝐇𝐈𝐄𝐌\n❗️1PN (46–63m²)\n❗️2PN (74–110m²)\n---\nHi [name],\nSonKim Land has officially introduced METRONAS THU THIEM today.";
         // MLC_TPL_FILE: bài mẫu thật để thử (không có thì dùng bài mẫu ngắn ở trên)
         let tpl = std::env::var("MLC_TPL_FILE").ok().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_else(|| tpl.to_string());
-        let msgs = campaign::wa_with_closing(campaign::wa_template_messages(&tpl, "Nguyễn Văn An"), campaign::wa_closing("test", 0));
+        let msgs = campaign::wa_with_closing(campaign::wa_template_messages(&tpl, "Nguyễn Văn An"), campaign::wa_closing("test", 0, campaign::LANG_VI));
         assert_eq!(cdp.eval_json(crate::wa::FOCUS_JS).unwrap()["ok"], json!(true));
         let t0 = Target { id: "test".into(), name: "test".into(), port, active: false };
         let (n, intr) = send_messages(&mut cdp, &t0, &name, &msgs, 0).unwrap();

@@ -1,6 +1,6 @@
 [package]
 name = "minhland-chat"
-version = "0.4.7"
+version = "0.4.8"
 edition = "2021"
 description = "Minhland Chat - quản lý nhiều tài khoản Zalo Web trong một cửa sổ. Dựa trên MultiZ của Sudo Software (MIT)"
 authors = ["Sudo Software <https://sudo.vn>"]

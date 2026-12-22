@@ -4847,9 +4847,13 @@ fn est_tokens(s: &str) -> usize {
     s.chars().count() * 10 / 25 + 1
 }
 
-/// Đơn vị cho biết một con số là dữ kiện sản phẩm (giá, diện tích, số phòng…).
-const FACT_UNITS: [&str; 16] =
-    ["tỷ", "tỉ", "triệu", "tr ", "m2", "m²", "ha", "%", "phòng", "pn", "tầng", "lầu", "căn", "km", "phút", "năm"];
+/// Đơn vị cho biết một con số là dữ kiện sản phẩm (giá, diện tích, số phòng…). Có cả đơn vị tiếng Anh (tin nhắn
+/// khách nước ngoài): chuẩn hóa về đơn vị tiếng Việt để so với tài liệu ("9 billion" phải có "9 tỷ").
+const FACT_UNITS: &[&str] = &[
+    "tỷ", "tỉ", "triệu", "tr ", "m2", "m²", "ha", "%", "phòng", "pn", "tầng", "lầu", "căn", "km", "phút", "năm", "billion", "bn",
+    "million", "mil", "sqm", "sq.m", "square meters", "square metres", "hectares", "hectare", "minutes", "minute", "mins", "years",
+    "year", "bedrooms", "bedroom", "floors", "storeys", "units",
+];
 
 /// Đơn vị ngay sau một con số (bỏ qua khoảng trắng, dấu nối khoảng "5-8", "5 đến 8"): trả về đơn vị đã chuẩn hóa.
 fn unit_after(rest: &str) -> Option<&'static str> {
@@ -4872,9 +4876,15 @@ fn unit_after(rest: &str) -> Option<&'static str> {
             r.starts_with(u) && !r[u.len()..].chars().next().map(|c| c.is_alphabetic()).unwrap_or(false)
         })
         .map(|u| match u.trim_end() {
-            "tỉ" => "tỷ",
-            "tr" => "triệu",
-            "m²" => "m2",
+            "tỉ" | "billion" | "bn" => "tỷ",
+            "tr" | "million" | "mil" => "triệu",
+            "m²" | "sqm" | "sq.m" | "square meters" | "square metres" => "m2",
+            "hectares" | "hectare" => "ha",
+            "minutes" | "minute" | "mins" => "phút",
+            "years" | "year" => "năm",
+            "bedrooms" | "bedroom" => "phòng",
+            "floors" | "storeys" => "tầng",
+            "units" => "căn",
             x => x,
         })
 }
@@ -5331,6 +5341,11 @@ mod tests {
         assert!(invented_numbers("15 ngày sau trả 10%, 30 phút ra sân bay", sola).is_empty());
         // số không kèm đơn vị sản phẩm thì bỏ qua (giờ, quận…)
         assert!(invented_numbers("Quận 7 nè, 14:30 em gọi anh, hotline 0909", src).is_empty());
+        // tin tiếng Anh: đơn vị tiếng Anh so với đơn vị tiếng Việt trong tài liệu
+        assert!(invented_numbers("Expected from 59 billion VND, semi-detached 26.4 to 28.9 billion, 30 minutes to the airport, 60 m²", sola).is_empty());
+        assert_eq!(invented_numbers("Villas from 15 billion VND, around 45 minutes away", sola), vec!["15", "45"]);
+        // "15 ngày" không chứng minh được "15 billion"
+        assert_eq!(invented_numbers("only 15 billion", sola), vec!["15"]);
     }
 
     #[test]
