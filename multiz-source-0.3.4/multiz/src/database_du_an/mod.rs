@@ -16,8 +16,7 @@ pub use store::Project;
 use crate::util::log;
 
 /// Văn bản dùng để tạo vector / tìm từ khóa cho một chunk: kèm tên tài liệu và mục.
-fn index_text(p: &Project, c: &store::StoredChunk) -> String {
-    let title = p.doc_title(&c.doc_id);
+fn index_text(title: &str, c: &store::StoredChunk) -> String {
     let mut s = String::new();
     if !title.is_empty() {
         s.push_str(&format!("Tài liệu: {title}\n"));
@@ -29,16 +28,9 @@ fn index_text(p: &Project, c: &store::StoredChunk) -> String {
     s
 }
 
-/// Thêm một tài liệu vào dự án. `progress(thông báo)` để hiện tiến độ. Trả về số chunk tạo ra.
-pub fn add_document(
-    project_id: &str,
-    title: &str,
-    text: &str,
-    ollama_url: &str,
-    embed_model: &str,
-    mut progress: impl FnMut(String),
-) -> Result<usize, String> {
-    let mut p = store::load(project_id).ok_or("Không đọc được dự án")?;
+/// Đọc dự án để thêm / sửa tài liệu; báo lỗi nếu vector hiện có không dùng chung được với `embed_model`.
+fn load_for_write(project_id: &str, embed_model: &str) -> Result<Project, String> {
+    let p = store::load(project_id).ok_or("Không đọc được dự án")?;
     if !p.chunks.is_empty() && p.vectors.len() != p.chunks.len() {
         return Err("Dữ liệu vector của dự án bị lệch — hãy xóa và tạo lại dự án.".into());
     }
@@ -48,36 +40,60 @@ pub fn add_document(
             p.embed_model
         ));
     }
-    progress("Đang chuẩn hóa văn bản…".into());
-    let clean = normalize::clean_text(text);
-    if clean.trim().is_empty() {
-        return Err("Văn bản trống.".into());
-    }
-    let pieces = chunker::chunk(&clean, chunker::Options::default());
-    let doc = store::Document {
-        id: format!("doc{}", crate::util::new_id().trim_start_matches("acc")),
-        title: if title.trim().is_empty() { format!("Tài liệu {}", p.documents.len() + 1) } else { title.trim().to_string() },
-        chars: clean.chars().count(),
-        added_at: crate::memory::now_str(),
-    };
-    let new_chunks: Vec<store::StoredChunk> = pieces
+    Ok(p)
+}
+
+fn split(doc_id: &str, clean: &str) -> Vec<store::StoredChunk> {
+    chunker::chunk(clean, chunker::Options::default())
         .into_iter()
         .enumerate()
-        .map(|(i, c)| store::StoredChunk { doc_id: doc.id.clone(), idx: i, section: c.section, text: c.text })
-        .collect();
-    progress(format!("Đã chia {} chunk, đang tạo vector bằng {embed_model}…", new_chunks.len()));
-    p.documents.push(doc.clone());
-    let texts: Vec<String> = new_chunks.iter().map(|c| index_text(&p, c)).collect();
-    let vecs = embed::embed_many(ollama_url, embed_model, &texts, |done, total| {
-        progress(format!("Đang tạo vector {done}/{total}…"))
-    })?;
+        .map(|(i, c)| store::StoredChunk { doc_id: doc_id.to_string(), idx: i, section: c.section, text: c.text })
+        .collect()
+}
+
+/// Ghi nhận số chiều vector mới vào dự án (phải khớp vector đã có).
+fn set_dim(p: &mut Project, vecs: &[Vec<f32>]) -> Result<(), String> {
     if let Some(v) = vecs.first() {
         if p.dim != 0 && p.dim != v.len() {
             return Err("Kích thước vector không khớp dự án.".into());
         }
         p.dim = v.len();
     }
+    Ok(())
+}
+
+/// Thêm một tài liệu vào dự án. `progress(thông báo)` để hiện tiến độ. Trả về số chunk tạo ra.
+pub fn add_document(
+    project_id: &str,
+    title: &str,
+    text: &str,
+    ollama_url: &str,
+    embed_model: &str,
+    mut progress: impl FnMut(String),
+) -> Result<usize, String> {
+    let mut p = load_for_write(project_id, embed_model)?;
+    progress("Đang chuẩn hóa văn bản…".into());
+    let clean = normalize::clean_text(text);
+    if clean.trim().is_empty() {
+        return Err("Văn bản trống.".into());
+    }
+    let mut doc = store::Document {
+        id: format!("doc{}", crate::util::new_id().trim_start_matches("acc")),
+        title: if title.trim().is_empty() { format!("Tài liệu {}", p.documents.len() + 1) } else { title.trim().to_string() },
+        chars: clean.chars().count(),
+        added_at: crate::memory::now_str(),
+        ..Default::default()
+    };
+    let new_chunks = split(&doc.id, &clean);
+    progress(format!("Đã chia {} chunk, đang tạo vector bằng {embed_model}…", new_chunks.len()));
+    let texts: Vec<String> = new_chunks.iter().map(|c| index_text(&doc.title, c)).collect();
+    let vecs = embed::embed_many(ollama_url, embed_model, &texts, |done, total| {
+        progress(format!("Đang tạo vector {done}/{total}…"))
+    })?;
+    set_dim(&mut p, &vecs)?;
     let n = new_chunks.len();
+    doc.source = store::write_source(project_id, &doc.id, &clean)?;
+    p.documents.push(doc.clone());
     p.chunks.extend(new_chunks);
     p.vectors.extend(vecs);
     p.embed_model = embed_model.to_string();
@@ -87,17 +103,105 @@ pub fn add_document(
     Ok(n)
 }
 
+/// Văn bản của một tài liệu để mở ra sửa.
+pub struct DocText {
+    pub title: String,
+    pub text: String,
+    /// true: tài liệu thêm từ bản cũ, không còn văn bản gốc nên được ghép lại từ các chunk
+    pub rebuilt: bool,
+}
+
+pub fn document_text(project_id: &str, doc_id: &str) -> Option<DocText> {
+    let p = store::load_meta(project_id)?;
+    let doc = p.documents.iter().find(|d| d.id == doc_id)?;
+    if let Some(text) = store::read_source(project_id, &doc.source) {
+        return Some(DocText { title: doc.title.clone(), text, rebuilt: false });
+    }
+    let mut chunks: Vec<&store::StoredChunk> = p.chunks.iter().filter(|c| c.doc_id == doc_id).collect();
+    chunks.sort_by_key(|c| c.idx);
+    let text = chunker::rebuild(chunks.iter().map(|c| (c.section.as_str(), c.text.as_str())), chunker::Options::default());
+    Some(DocText { title: doc.title.clone(), text, rebuilt: true })
+}
+
+/// Sửa tiêu đề / nội dung một tài liệu, giữ nguyên chỗ của nó trong dự án. Chunk không đổi thì dùng lại vector cũ.
+/// Trả về (tổng số chunk, số chunk phải tạo vector lại). Lỗi giữa chừng thì tài liệu cũ còn nguyên.
+pub fn update_document(
+    project_id: &str,
+    doc_id: &str,
+    title: &str,
+    text: &str,
+    ollama_url: &str,
+    embed_model: &str,
+    mut progress: impl FnMut(String),
+) -> Result<(usize, usize), String> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err("Hãy nhập tiêu đề tài liệu.".into());
+    }
+    let clean = normalize::clean_text(text);
+    let chunks = split(doc_id, &clean);
+    if chunks.is_empty() {
+        return Err("Tài liệu chưa có nội dung. Muốn bỏ hẳn tài liệu thì dùng nút Xóa tài liệu.".into());
+    }
+    let p = load_for_write(project_id, embed_model)?;
+    let old_title = p.doc_title(doc_id);
+    let known: std::collections::HashMap<String, &Vec<f32>> =
+        p.chunks.iter().zip(&p.vectors).filter(|(c, _)| c.doc_id == doc_id).map(|(c, v)| (index_text(old_title, c), v)).collect();
+    let texts: Vec<String> = chunks.iter().map(|c| index_text(title, c)).collect();
+    let missing: Vec<String> = texts.iter().filter(|t| !known.contains_key(*t)).cloned().collect();
+    progress(format!("{} chunk, cần tạo lại vector cho {} chunk…", chunks.len(), missing.len()));
+    let fresh = embed::embed_many(ollama_url, embed_model, &missing, |done, total| {
+        progress(format!("Đang tạo vector {done}/{total}…"))
+    })?;
+    let mut fresh_it = fresh.iter();
+    let vecs: Vec<Vec<f32>> =
+        texts.iter().map(|t| known.get(t).copied().or_else(|| fresh_it.next()).cloned().unwrap_or_default()).collect();
+
+    // tạo vector có thể mất vài phút: đọc lại dự án rồi mới thay
+    let mut p = load_for_write(project_id, embed_model)?;
+    set_dim(&mut p, &fresh)?;
+    let Some(di) = p.documents.iter().position(|d| d.id == doc_id) else {
+        return Err("Tài liệu này không còn trong dự án.".into());
+    };
+    let at = p.chunks.iter().position(|c| c.doc_id == doc_id).unwrap_or(p.chunks.len());
+    let n = chunks.len();
+    drop_chunks(&mut p, doc_id);
+    p.chunks.splice(at..at, chunks);
+    p.vectors.splice(at..at, vecs);
+    let now = crate::memory::now_str();
+    let source = store::write_source(project_id, doc_id, &clean)?;
+    let doc = &mut p.documents[di];
+    doc.title = title.to_string();
+    doc.chars = clean.chars().count();
+    doc.edited_at = now.clone();
+    let old_source = std::mem::replace(&mut doc.source, source);
+    p.embed_model = embed_model.to_string();
+    p.updated_at = now;
+    store::save(&p)?;
+    store::remove_source(project_id, &old_source);
+    log(&format!("Database dự án \"{}\": sửa \"{title}\" — {n} chunk, tạo lại vector {}", p.name, missing.len()));
+    Ok((n, missing.len()))
+}
+
+/// Bỏ các chunk (và vector đi kèm) của một tài liệu.
+fn drop_chunks(p: &mut Project, doc_id: &str) {
+    let keep: Vec<bool> = p.chunks.iter().map(|c| c.doc_id != doc_id).collect();
+    if p.vectors.len() == p.chunks.len() {
+        let mut k = keep.iter();
+        p.vectors.retain(|_| *k.next().unwrap_or(&true));
+    }
+    p.chunks.retain(|c| c.doc_id != doc_id);
+}
+
 pub fn remove_document(project_id: &str, doc_id: &str) -> Result<(), String> {
     let mut p = store::load(project_id).ok_or("Không đọc được dự án")?;
-    let keep: Vec<bool> = p.chunks.iter().map(|c| c.doc_id != doc_id).collect();
-    let has_vectors = p.vectors.len() == p.chunks.len();
-    p.chunks = p.chunks.iter().zip(&keep).filter(|(_, k)| **k).map(|(c, _)| c.clone()).collect();
-    if has_vectors {
-        p.vectors = p.vectors.iter().zip(&keep).filter(|(_, k)| **k).map(|(v, _)| v.clone()).collect();
-    }
+    drop_chunks(&mut p, doc_id);
+    let source = p.documents.iter().find(|d| d.id == doc_id).map(|d| d.source.clone()).unwrap_or_default();
     p.documents.retain(|d| d.id != doc_id);
     p.updated_at = crate::memory::now_str();
-    store::save(&p)
+    store::save(&p)?;
+    store::remove_source(project_id, &source);
+    Ok(())
 }
 
 /// Một kết quả truy xuất.
@@ -122,7 +226,7 @@ pub fn retrieve(project_id: &str, query: &str, ollama_url: &str, embed_model: &s
     }
     let model = if p.embed_model.is_empty() { embed_model } else { p.embed_model.as_str() };
     let qv = embed::embed_one(ollama_url, model, query)?;
-    let tokens: Vec<Vec<String>> = p.chunks.iter().map(|c| normalize::tokens(&index_text(&p, c))).collect();
+    let tokens: Vec<Vec<String>> = p.chunks.iter().map(|c| normalize::tokens(&index_text(p.doc_title(&c.doc_id), c))).collect();
     // bge-m3: thử thực tế câu đúng ~0,49–0,61, câu lạc đề ~0,36–0,39 -> ngưỡng 0,45
     let hits = search::hybrid(&qv, query, &p.vectors, &tokens, k, 0.45);
     Ok(hits
@@ -219,6 +323,70 @@ mod tests {
                 println!("  (không có đoạn liên quan)");
             }
         }
+        store::delete(&p.id).expect("delete");
+    }
+
+    /// Ghép lại mọi tài liệu đang có rồi chia lại: phải ra đúng các chunk cũ. Chỉ đọc.
+    /// `cargo test live_rebuild -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_rebuild() {
+        for (id, name, ..) in store::list() {
+            let p = store::load_meta(&id).unwrap();
+            for d in &p.documents {
+                let t = document_text(&id, &d.id).unwrap();
+                let new = split(&d.id, &normalize::clean_text(&t.text));
+                let mut old: Vec<_> = p.chunks.iter().filter(|c| c.doc_id == d.id).collect();
+                old.sort_by_key(|c| c.idx);
+                let same = new.iter().zip(&old).filter(|(a, b)| a.section == b.section && a.text == b.text).count();
+                println!("{name} / {}: cũ {} chunk, chia lại {}, giống {same}", d.title, old.len(), new.len());
+                if let Some((a, b)) = new.iter().zip(&old).find(|(a, b)| a.section != b.section || a.text != b.text) {
+                    println!("   CŨ  [{}] {:?}\n   MỚI [{}] {:?}", b.section, b.text.chars().take(200).collect::<String>(), a.section, a.text.chars().take(200).collect::<String>());
+                }
+            }
+        }
+    }
+
+    /// Thêm → sửa → đổi tên → xóa, chạy thật với Ollama. Đặt LOCALAPPDATA sang thư mục tạm.
+    /// `cargo test live_edit_document -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_edit_document() {
+        let (url, model) = ("http://127.0.0.1:11434", "bge-m3:latest");
+        let p = store::create("__test_sua__").expect("create");
+        let doc = "I. Vị trí\nNằm trên đường Nguyễn Xiển.\n\nII. Giá bán\nCăn 2PN giá 3,1 tỷ.\n\nIII. Vay\nVay 70%, ân hạn 18 tháng.";
+        add_document(&p.id, "Bảng giá", doc, url, model, |_| {}).expect("add");
+        add_document(&p.id, "Khác", "Tài liệu khác, không được đụng tới.", url, model, |_| {}).expect("add 2");
+        let before = store::load(&p.id).unwrap();
+        let id = before.documents[0].id.clone();
+        let t = document_text(&p.id, &id).unwrap();
+        assert!(!t.rebuilt && t.text == doc);
+
+        let edited = t.text.replace("3,1 tỷ", "3,5 tỷ");
+        assert_eq!(update_document(&p.id, &id, "Bảng giá", &edited, url, model, |_| {}).expect("sửa"), (3, 1));
+        let a = store::load(&p.id).unwrap();
+        assert_eq!((a.documents.len(), a.chunks.len(), a.vectors.len()), (2, 4, 4));
+        assert_eq!(a.documents[0].id, id);
+        assert!(!a.documents[0].edited_at.is_empty());
+        assert_eq!(document_text(&p.id, &id).unwrap().text, edited);
+        assert_eq!((&a.vectors[0], &a.vectors[2], &a.vectors[3]), (&before.vectors[0], &before.vectors[2], &before.vectors[3]));
+        assert_ne!(a.vectors[1], before.vectors[1]);
+        let f = retrieve(&p.id, "căn 2PN giá bao nhiêu", url, model, 2).unwrap();
+        assert!(f[0].text.contains("3,5 tỷ") && !f.iter().any(|x| x.text.contains("3,1 tỷ")));
+
+        // Ollama lỗi, văn bản trống: giữ nguyên bản đang có
+        assert!(update_document(&p.id, &id, "Bảng giá", "Nội dung mới", "http://127.0.0.1:9", model, |_| {}).is_err());
+        assert!(update_document(&p.id, &id, "Bảng giá", " \n", url, model, |_| {}).is_err());
+        assert_eq!(document_text(&p.id, &id).unwrap().text, edited);
+
+        // đổi tên: vector có kèm tên tài liệu nên phải tạo lại hết
+        assert_eq!(update_document(&p.id, &id, "Bảng giá T12", &edited, url, model, |_| {}).expect("đổi tên"), (3, 3));
+        let docs = store::root().join(&p.id).join("docs");
+        assert_eq!(std::fs::read_dir(&docs).unwrap().count(), 2, "file văn bản cũ phải được dọn");
+        remove_document(&p.id, &id).expect("xóa");
+        let z = store::load(&p.id).unwrap();
+        assert_eq!((z.documents.len(), z.chunks.len(), z.vectors.len()), (1, 1, 1));
+        assert_eq!(std::fs::read_dir(&docs).unwrap().count(), 1);
         store::delete(&p.id).expect("delete");
     }
 

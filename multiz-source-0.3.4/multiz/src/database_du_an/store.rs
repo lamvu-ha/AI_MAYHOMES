@@ -1,6 +1,7 @@
 //! Lưu dự án trên đĩa: %LOCALAPPDATA%\MinhlandChat\projects\<id>\
 //!   project.json — thông tin dự án, danh sách tài liệu, nội dung + mục của từng chunk
 //!   vectors.bin  — vector của các chunk (f32 little-endian, nối liền, cùng thứ tự với chunks)
+//!   docs\*.txt   — văn bản gốc của từng tài liệu, để mở ra sửa (tài liệu thêm trước bản 0.4.17 không có)
 
 use std::path::PathBuf;
 
@@ -15,6 +16,12 @@ pub struct Document {
     pub title: String,
     pub chars: usize,
     pub added_at: String,
+    /// lần sửa gần nhất (rỗng: chưa sửa)
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub edited_at: String,
+    /// tên file văn bản gốc trong docs\ (rỗng: chưa lưu, phải ghép lại từ các chunk)
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub source: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -111,6 +118,31 @@ pub fn save(p: &Project) -> Result<(), String> {
     std::fs::rename(&tb, d.join("vectors.bin")).map_err(|e| e.to_string())?;
     std::fs::rename(&tj, d.join("project.json")).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+fn source_path(project_id: &str, source: &str) -> Option<PathBuf> {
+    valid_id(source).then_some(())?;
+    Some(dir(project_id)?.join("docs").join(format!("{source}.txt")))
+}
+
+/// Ghi văn bản gốc ra file MỚI, trả về tên để đặt vào `Document::source`. Mỗi lần sửa là một file khác, nên project.json
+/// luôn trỏ tới đúng văn bản đã chia chunk dù app tắt giữa chừng.
+pub fn write_source(project_id: &str, doc_id: &str, text: &str) -> Result<String, String> {
+    let name = format!("{doc_id}r{}", crate::util::new_id().trim_start_matches("acc"));
+    let path = source_path(project_id, &name).ok_or("id tài liệu không hợp lệ")?;
+    std::fs::create_dir_all(path.parent().ok_or("đường dẫn không hợp lệ")?).map_err(|e| e.to_string())?;
+    std::fs::write(&path, text).map_err(|e| e.to_string())?;
+    Ok(name)
+}
+
+pub fn read_source(project_id: &str, source: &str) -> Option<String> {
+    std::fs::read_to_string(source_path(project_id, source)?).ok()
+}
+
+pub fn remove_source(project_id: &str, source: &str) {
+    if let Some(p) = source_path(project_id, source) {
+        let _ = std::fs::remove_file(p);
+    }
 }
 
 pub fn create(name: &str) -> Result<Project, String> {

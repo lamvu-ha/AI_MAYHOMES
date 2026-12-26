@@ -28,6 +28,7 @@ const ID_SEARCH: i32 = 4006;
 const ID_CLOSE: i32 = 4007;
 const ID_IMAGES: i32 = 4008;
 const ID_VIEW: i32 = 4009;
+const ID_EDITDOC: i32 = 4010;
 const WM_PROGRESS: u32 = 0x8000 + 40;
 const WM_ADD_DONE: u32 = 0x8000 + 41;
 const WM_SEARCH_DONE: u32 = 0x8000 + 42;
@@ -60,6 +61,8 @@ struct Dlg {
     searchbtn: HWND,
     results: HWND,
     grays: Vec<HWND>,
+    /// nút phải khóa khi đang nạp tài liệu (sửa / xóa lúc này sẽ bị bản đang nạp ghi đè)
+    lock: Vec<HWND>,
     doc_ids: Vec<String>,
 }
 
@@ -124,7 +127,7 @@ unsafe fn reload_docs(d: &mut Dlg) {
     set_text(d.imgbtn, &format!("Kho ảnh ({})…", crate::images::list(&id).len()));
     let Some(p) = store::load(&id) else { return };
     for (row, doc) in p.documents.iter().enumerate() {
-        let cols = [doc.title.clone(), p.chunk_count(&doc.id).to_string(), doc.chars.to_string(), doc.added_at.clone()];
+        let cols = [doc.title.clone(), p.chunk_count(&doc.id).to_string(), doc.chars.to_string(), if doc.edited_at.is_empty() { doc.added_at.clone() } else { doc.edited_at.clone() }];
         let mut t0 = w(&cols[0]);
         let mut it: LVITEMW = std::mem::zeroed();
         it.mask = LVIF_TEXT | LVIF_PARAM;
@@ -141,17 +144,17 @@ unsafe fn reload_docs(d: &mut Dlg) {
         }
         d.doc_ids.push(doc.id.clone());
     }
-    let model = if p.embed_model.is_empty() { "(chưa tạo vector)".to_string() } else { format!("{} · {} chiều", p.embed_model, p.dim) };
-    set_text(
-        d.info,
-        &format!("{} tài liệu · {} chunk · vector: {model} · cập nhật {}", p.documents.len(), p.chunks.len(), p.updated_at),
-    );
+    let model = if p.embed_model.is_empty() { String::new() } else { format!(" · {}", p.embed_model.trim_end_matches(":latest")) };
+    set_text(d.info, &format!("{} tài liệu · {} chunk{model}", p.documents.len(), p.chunks.len()));
 }
 
 unsafe fn set_busy(d: &mut Dlg, busy: bool) {
     d.busy = busy;
     EnableWindow(d.addbtn, (!busy) as i32);
     EnableWindow(d.searchbtn, (!busy) as i32);
+    for h in &d.lock {
+        EnableWindow(*h, (!busy) as i32);
+    }
 }
 
 unsafe fn do_create(hwnd: HWND) {
@@ -189,18 +192,39 @@ unsafe fn do_delete_project(hwnd: HWND) {
     });
 }
 
-unsafe fn do_delete_doc(hwnd: HWND) {
+/// (dự án, tài liệu đang chọn trong danh sách); chưa chọn tài liệu thì nhắc.
+unsafe fn selected_doc(hwnd: HWND) -> Option<(String, String)> {
     let job = DLG.with(|dd| {
-        dd.borrow().as_ref().and_then(|d| {
+        dd.borrow().as_ref().filter(|d| !d.busy).map(|d| {
             let i = SendMessageW(d.docs, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as LPARAM);
             if i < 0 {
                 return None;
             }
             Some((cur_id(d)?, d.doc_ids.get(i as usize)?.clone()))
         })
+    })?;
+    if job.is_none() {
+        msgbox(hwnd, "Hãy bấm chọn một tài liệu trong danh sách trước.", MB_OK | MB_ICONINFORMATION);
+    }
+    job
+}
+
+unsafe fn do_edit_doc(hwnd: HWND) {
+    let Some((pid, did)) = selected_doc(hwnd) else { return };
+    let name = DLG.with(|dd| dd.borrow().as_ref().and_then(|d| d.projects.get(d.cur?).map(|p| p.1.clone()))).unwrap_or_default();
+    let Some((n, redone)) = crate::doc_editor::open(hwnd, &pid, &name, &did) else { return };
+    DLG.with(|dd| {
+        if let Some(d) = dd.borrow_mut().as_mut() {
+            reload_projects(d, Some(pid));
+            set_text(d.progress, &format!("Đã lưu tài liệu: {n} chunk, {redone} chunk có thay đổi. AI dùng nội dung mới từ bây giờ."));
+        }
     });
-    let Some((pid, did)) = job else { return };
-    if msgbox(hwnd, "Xóa tài liệu đã chọn và các chunk của nó?", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES {
+}
+
+unsafe fn do_delete_doc(hwnd: HWND) {
+    let Some((pid, did)) = selected_doc(hwnd) else { return };
+    let title = store::load_meta(&pid).map(|p| p.doc_title(&did).to_string()).unwrap_or_default();
+    if msgbox(hwnd, &format!("Xóa tài liệu \"{title}\"?\n\nAI sẽ không còn tra được nội dung này."), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES {
         return;
     }
     if let Err(e) = db::remove_document(&pid, &did) {
@@ -408,6 +432,7 @@ unsafe extern "system" fn dlg_proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -
                 ID_DELPROJ => do_delete_project(hwnd),
                 ID_DELDOC => do_delete_doc(hwnd),
                 ID_VIEW => do_view(hwnd),
+                ID_EDITDOC => do_edit_doc(hwnd),
                 ID_ADD => do_add(hwnd),
                 ID_SEARCH => do_search(hwnd),
                 ID_IMAGES => {
@@ -535,12 +560,11 @@ pub fn open(owner: HWND, select: Option<String>) -> Option<String> {
         let combo = mk("COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32, 80, 54, 330, 300, ID_PROJECT);
         let newname = edit(424, 54, 200);
         cue(newname, "Tên dự án mới");
-        btn("Tạo dự án", 632, 52, 120, ID_CREATE);
-        btn("Xóa dự án", 760, 52, 116, ID_DELPROJ);
+        let mut lock = vec![btn("Tạo dự án", 632, 52, 120, ID_CREATE), btn("Xóa dự án", 760, 52, 116, ID_DELPROJ)];
 
         let docs = mk("SysListView32", "", WS_TABSTOP | WS_BORDER | LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SINGLESEL, 24, 94, CW - 48, 168, 0);
         SendMessageW(docs, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER) as LPARAM);
-        for (i, (t, cx)) in [("Tài liệu", 420), ("Chunk", 80), ("Ký tự", 100), ("Ngày thêm", 150)].iter().enumerate() {
+        for (i, (t, cx)) in [("Tài liệu", 420), ("Chunk", 80), ("Ký tự", 100), ("Cập nhật", 150)].iter().enumerate() {
             let mut tt = w(t);
             let mut col: LVCOLUMNW = std::mem::zeroed();
             col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
@@ -549,9 +573,10 @@ pub fn open(owner: HWND, select: Option<String>) -> Option<String> {
             col.iSubItem = i as i32;
             SendMessageW(docs, LVM_INSERTCOLUMNW, i, &col as *const _ as LPARAM);
         }
-        btn("Xóa tài liệu đã chọn", 24, 270, 180, ID_DELDOC);
-        btn("Xem chunk…", 212, 270, 120, ID_VIEW);
-        let info = mk("STATIC", "", SS_LEFT | SS_NOPREFIX, 342, 276, CW - 366 - 180, 22, -1);
+        lock.push(btn("Sửa tài liệu…", 24, 270, 130, ID_EDITDOC));
+        lock.push(btn("Xóa tài liệu", 162, 270, 120, ID_DELDOC));
+        lock.push(btn("Xem chunk…", 290, 270, 110, ID_VIEW));
+        let info = mk("STATIC", "", SS_LEFT | SS_NOPREFIX, 410, 276, CW - 434 - 180, 22, -1);
         let imgbtn = btn("Kho ảnh…", CW - 24 - 170, 270, 170, ID_IMAGES);
 
         label("Thêm tài liệu — tiêu đề", 24, 322, 170);
@@ -568,6 +593,7 @@ pub fn open(owner: HWND, select: Option<String>) -> Option<String> {
             0,
         );
         cue(paste, "Dán nội dung tài liệu (văn bản, bảng copy từ Word/Excel…). Hệ thống tự chuẩn hóa, chia chunk theo mục và tạo vector.");
+        SendMessageW(paste, EM_SETLIMITTEXT, 0, 0); // mặc định dán quá ~30.000 ký tự là bị cắt
         let addbtn = btn("Thêm && chia chunk", 24, 514, 200, ID_ADD);
         let progress = mk("STATIC", "", SS_LEFT | SS_NOPREFIX, 234, 520, CW - 258, 22, -1);
 
@@ -608,6 +634,7 @@ pub fn open(owner: HWND, select: Option<String>) -> Option<String> {
             searchbtn,
             results,
             grays: vec![info, progress],
+            lock,
             doc_ids: vec![],
         };
         reload_projects(&mut d, select);

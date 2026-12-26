@@ -205,20 +205,17 @@ pub fn chunk(text: &str, opt: Options) -> Vec<Chunk> {
             return;
         }
         let mut cur = String::new();
-        let mut last_full = String::new();
         for p in pieces.drain(..) {
             if word_count(&cur) + word_count(&p) > opt.target_words && !cur.is_empty() {
                 out.push(Chunk { section: section.clone(), text: cur.clone() });
-                last_full = cur.clone();
-                cur = tail_words(&last_full, opt.overlap_words); // chồng lấn
+                cur = tail_words(&cur, opt.overlap_words); // chồng lấn
             }
             if !cur.is_empty() {
                 cur.push_str("\n\n");
             }
             cur.push_str(&p);
         }
-        let overlap_only = !last_full.is_empty() && word_count(&cur) <= opt.overlap_words + 5;
-        if !cur.trim().is_empty() && !overlap_only {
+        if !cur.trim().is_empty() {
             out.push(Chunk { section, text: cur });
         }
     };
@@ -246,9 +243,61 @@ pub fn chunk(text: &str, opt: Options) -> Vec<Chunk> {
     out
 }
 
+/// Ghép các chunk (đúng thứ tự) của một tài liệu về lại văn bản để sửa: bỏ phần chồng lấn, đặt lại tiêu đề mục dạng "# …".
+/// Chia lại văn bản này ra đúng các chunk cũ.
+pub fn rebuild<'a>(chunks: impl Iterator<Item = (&'a str, &'a str)>, opt: Options) -> String {
+    let mut out: Vec<String> = vec![];
+    let mut prev: Option<(&str, &str)> = None;
+    for (section, text) in chunks {
+        let mut body = text;
+        match prev {
+            Some((s, t)) if s == section => {
+                let tail = tail_words(t, opt.overlap_words);
+                body = text.strip_prefix(tail.as_str()).and_then(|r| r.strip_prefix("\n\n")).unwrap_or(text);
+            }
+            _ => {
+                let old: Vec<&str> = prev.map(|(s, _)| s.split(" > ").collect()).unwrap_or_default();
+                let new: Vec<&str> = section.split(" > ").collect();
+                let same = old.iter().zip(&new).take_while(|(a, b)| a == b).count().min(new.len() - 1);
+                for (i, h) in new.iter().enumerate().skip(same).filter(|(_, h)| !h.is_empty()) {
+                    out.push(format!("{} {h}", "#".repeat(i + 1)));
+                }
+            }
+        }
+        out.push(body.to_string());
+        prev = Some((section, text));
+    }
+    out.join("\n\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pairs(c: &[Chunk]) -> Vec<(&str, &str)> {
+        c.iter().map(|c| (c.section.as_str(), c.text.as_str())).collect()
+    }
+
+    #[test]
+    fn rebuild_gives_same_chunks() {
+        let long = "Căn hộ có ban công rộng, nhìn ra công viên. ".repeat(120);
+        let rows: String = (0..200).map(|i| format!("A-{i}\t65m2\t{i} tỷ\n")).collect();
+        let t = format!(
+            "Mở đầu.\n\nDỰ ÁN A\nGiới thiệu.\n\n1. Vị trí\n{long}\n\nII. GIÁ BÁN\nGhi chú:\nMã\tDiện tích\tGiá\n{rows}\n1. Vay\nVay 70%."
+        );
+        let opt = Options::default();
+        let a = chunk(&t, opt);
+        assert!(a.len() > 6);
+        let text = rebuild(pairs(&a).into_iter(), opt);
+        assert_eq!(pairs(&chunk(&text, opt)), pairs(&a));
+    }
+
+    #[test]
+    fn short_last_paragraph_is_kept() {
+        let t = format!("{}\n\nHotline 0900000000", "Căn hộ đẹp. ".repeat(116));
+        let c = chunk(&t, Options::default());
+        assert!(c.last().unwrap().text.ends_with("Hotline 0900000000"));
+    }
 
     #[test]
     fn headings_and_sections() {

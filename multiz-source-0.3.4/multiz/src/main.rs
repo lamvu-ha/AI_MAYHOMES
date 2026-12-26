@@ -19,6 +19,7 @@ mod config;
 mod contacts;
 mod database_du_an;
 mod dialog;
+mod doc_editor;
 mod project_dialog;
 mod store_dialog;
 mod split_dialog;
