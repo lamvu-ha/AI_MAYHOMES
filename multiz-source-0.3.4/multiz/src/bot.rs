@@ -21,6 +21,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 use crate::ai::{AccountAi, AiConfig, Connection, Mode, Schedule};
 use crate::broadcast;
 use crate::classify::{self, Class};
+use crate::handoff;
 use crate::cdp::Cdp;
 use crate::memory::{self, Profile};
 use crate::nurture;
@@ -76,7 +77,13 @@ fn name_key(name: &str) -> String {
 }
 
 fn is_paused(st: &AccState, name: &str) -> bool {
-    st.paused.get(&name_key(name)).map(|(at, _)| at.elapsed() < PAUSE).unwrap_or(false)
+    st.paused.get(&name_key(name)).map(|i| i.active(nurture::now())).unwrap_or(false)
+}
+
+/// Tạm dừng AI ở hội thoại (đã bàn giao cho người thật) và ghi xuống đĩa ngay, để app mở lại vẫn nhớ.
+fn pause(st: &mut AccState, acc: &str, name: &str, reason: String) {
+    st.paused.insert(name_key(name), handoff::Item { at: nurture::now(), reason });
+    handoff::save(acc, &st.paused);
 }
 
 /// Lý do AI đang tạm dừng ở hội thoại (đã bàn giao cho người thật), nếu có.
@@ -96,6 +103,14 @@ pub fn request_resume(acc: &str, conv_name: &str) {
 
 /// Áp dụng yêu cầu "tiếp tục", bỏ các lần tạm dừng đã hết hạn và công bố danh sách cho giao diện.
 fn sync_paused(hwnd: isize, acc: &str, st: &mut AccState) {
+    if !st.paused_loaded {
+        st.paused_loaded = true;
+        st.paused = handoff::load(acc);
+        if !st.paused.is_empty() {
+            log(&format!("Trợ lý AI: nhớ lại {} hội thoại đã bàn giao cho bạn", st.paused.len()));
+        }
+    }
+    let before = st.paused.len();
     let resume: Vec<String> = match shared().lock() {
         Ok(mut s) => {
             let mine = s.resume.iter().filter(|(a, _)| a == acc).map(|(_, n)| n.clone()).collect();
@@ -108,8 +123,12 @@ fn sync_paused(hwnd: isize, acc: &str, st: &mut AccState) {
         st.paused.remove(n);
         log(&format!("Trợ lý AI: tiếp tục trả lời ở \"{n}\" theo yêu cầu của bạn"));
     }
-    st.paused.retain(|_, (at, _)| at.elapsed() < PAUSE);
-    let view: HashMap<String, String> = st.paused.iter().map(|(k, (_, r))| (k.clone(), r.clone())).collect();
+    let now = nurture::now();
+    st.paused.retain(|_, i| i.active(now));
+    if st.paused.len() != before {
+        handoff::save(acc, &st.paused);
+    }
+    let view: HashMap<String, String> = st.paused.iter().map(|(k, i)| (k.clone(), i.reason.clone())).collect();
     let changed = match shared().lock() {
         Ok(mut s) => {
             let old = s.paused_view.get(acc);
@@ -124,7 +143,7 @@ fn sync_paused(hwnd: isize, acc: &str, st: &mut AccState) {
     }
 }
 
-/// Tên hội thoại đang mở của tài khoản (chỉ biết khi tài khoản đang bật AI).
+/// Tên hội thoại đang mở của tài khoản (do start_page_watcher cập nhật).
 pub fn open_conversation(acc: &str) -> Option<String> {
     shared().lock().ok().and_then(|s| s.open_convs.get(acc).cloned())
 }
@@ -254,47 +273,91 @@ pub fn read_friends(port: u16) -> Result<(Vec<Friend>, Vec<Label>), String> {
     Ok((friends, labels))
 }
 
-/// Đọc ngay tên hội thoại đang mở (dùng lúc người dùng bấm nút, để không tắt nhầm hội thoại).
-pub fn read_open_now(port: u16) -> Option<String> {
-    if port == 0 {
-        return None;
+/// Luồng nhẹ, riêng, đọc trang của mọi tài khoản đang chạy (kể cả khi luồng trợ lý đang bận soạn câu trả lời):
+///   - tài khoản đang xem: 0,5 giây đọc tên hội thoại đang mở một lần, để nút "Tắt AI" / "Chăm khách" luôn đúng;
+///   - mọi tài khoản: 2,5 giây quét danh sách hội thoại một lần để báo tin mới (thay cho đọc cửa sổ bằng UI Automation,
+///     vốn bắt Chrome dựng cây trợ năng cho cả trang nên làm Zalo chậm đi).
+pub fn start_page_watcher(hwnd: isize) {
+    const SCAN_EVERY: Duration = Duration::from_millis(2500);
+    struct Page {
+        port: u16,
+        cdp: Cdp,
     }
-    Cdp::connect(port).ok().and_then(|mut c| read_open(&mut c).ok().flatten())
-}
-
-/// Luồng nhẹ, riêng: 0,5 giây đọc tên hội thoại đang mở một lần cho các tài khoản đang chạy,
-/// để nút "Tắt AI" / "Chăm khách" luôn đúng — kể cả khi luồng trợ lý đang bận soạn câu trả lời.
-pub fn start_open_watcher(hwnd: isize) {
     std::thread::spawn(move || {
-        let mut conns: HashMap<String, (u16, Cdp)> = HashMap::new();
+        let mut pages: HashMap<String, Page> = HashMap::new();
+        let mut lists: HashMap<String, crate::watcher::ListState> = HashMap::new();
+        let mut next_scan: HashMap<String, Instant> = HashMap::new();
         loop {
             std::thread::sleep(Duration::from_millis(500));
             let targets = shared().lock().map(|s| s.targets.clone()).unwrap_or_default();
-            conns.retain(|id, _| targets.iter().any(|t| &t.id == id));
+            let known = |id: &String| targets.iter().any(|t| &t.id == id && t.port != 0);
+            pages.retain(|id, _| known(id));
+            lists.retain(|id, _| known(id));
+            next_scan.retain(|id, _| known(id));
             for t in &targets {
                 if t.port == 0 {
-                    conns.remove(&t.id);
                     publish_open(hwnd, &t.id, None);
                     continue;
                 }
-                if conns.get(&t.id).map(|(p, _)| *p != t.port).unwrap_or(true) {
+                let scan_due = next_scan.get(&t.id).map(|n| Instant::now() >= *n).unwrap_or(true);
+                if !scan_due && !t.active {
+                    continue;
+                }
+                if pages.get(&t.id).map(|p| p.port != t.port).unwrap_or(true) {
                     match Cdp::connect(t.port) {
-                        Ok(c) => {
-                            conns.insert(t.id.clone(), (t.port, c));
+                        Ok(mut cdp) => {
+                            // một trang bị treo không được giữ chân việc theo dõi các tài khoản khác
+                            cdp.set_read_timeout(Duration::from_secs(5));
+                            pages.insert(t.id.clone(), Page { port: t.port, cdp });
                         }
-                        Err(_) => continue, // trang chưa sẵn sàng, thử lại sau
+                        Err(_) => {
+                            // trang chưa sẵn sàng, thử lại sau
+                            next_scan.insert(t.id.clone(), Instant::now() + SCAN_EVERY);
+                            continue;
+                        }
                     }
                 }
-                let Some((_, c)) = conns.get_mut(&t.id) else { continue };
-                match read_open(c) {
-                    Ok(name) => publish_open(hwnd, &t.id, name.as_deref()),
-                    Err(_) => {
-                        conns.remove(&t.id);
-                    }
+                let Some(p) = pages.get_mut(&t.id) else { continue };
+                let started = Instant::now();
+                let ok = if scan_due {
+                    next_scan.insert(t.id.clone(), started + SCAN_EVERY);
+                    watch_list(hwnd, t, &mut p.cdp, lists.entry(t.id.clone()).or_default())
+                } else {
+                    read_open(&mut p.cdp).map(|name| publish_open(hwnd, &t.id, name.as_deref()))
+                };
+                if t.active {
+                    crate::stall::page(&t.name, started.elapsed().as_millis());
+                }
+                if ok.is_err() {
+                    pages.remove(&t.id);
+                    next_scan.insert(t.id.clone(), Instant::now() + SCAN_EVERY);
                 }
             }
         }
     });
+}
+
+/// Quét danh sách hội thoại một lần: cập nhật hội thoại đang mở và báo tin mới.
+fn watch_list(hwnd: isize, t: &Target, cdp: &mut Cdp, list: &mut crate::watcher::ListState) -> Result<(), String> {
+    let scan: Scan = serde_json::from_value(cdp.eval_json(wjs(cdp.wa, SCAN_JS, crate::wa::SCAN_JS))?).map_err(|e| e.to_string())?;
+    publish_open(hwnd, &t.id, scan.open.as_ref().map(|o| o.name.as_str()));
+    if !scan.ready {
+        return Ok(());
+    }
+    let rows: Vec<crate::watcher::Row> = scan
+        .items
+        .iter()
+        .filter(|c| !c.id.is_empty())
+        .map(|c| crate::watcher::Row { id: &c.id, name: &c.name, unread: c.unread, preview: &c.preview })
+        .collect();
+    let new = list.update(&rows, t.active);
+    if !new.is_empty() {
+        crate::watcher::push(
+            hwnd,
+            new.into_iter().map(|(title, text)| crate::watcher::Event { id: t.id.clone(), title, text }).collect(),
+        );
+    }
+    Ok(())
 }
 
 /// Hội thoại đang mở: (tên, id, là nhóm?) — dùng khi bật "Chăm khách".
@@ -924,7 +987,9 @@ struct AccState {
     /// frame id của tin cuối đã xử lý (không xử lý lại cùng một tin)
     handled: HashMap<String, String>,
     /// hội thoại chuyển cho người thật -> tạm dừng
-    paused: HashMap<String, (Instant, String)>,
+    paused: handoff::Chats,
+    /// đã đọc lại danh sách bàn giao từ đĩa chưa
+    paused_loaded: bool,
     /// các lần AI đã gửi trong từng hội thoại (để giới hạn / giờ)
     sent: HashMap<String, Vec<Instant>>,
     day: (u16, u16, u16),
@@ -977,7 +1042,6 @@ fn limits_ok(a: &AccountAi, st: &mut AccState, conv_id: &str, mode: Mode) -> boo
     !(a.max_per_chat_hour > 0 && times.len() as u32 >= a.max_per_chat_hour)
 }
 
-const PAUSE: Duration = Duration::from_secs(12 * 3600);
 const AWAY_EVERY: Duration = Duration::from_secs(12 * 3600);
 
 pub fn start(notify_hwnd: isize) {
@@ -1008,8 +1072,7 @@ pub fn start(notify_hwnd: isize) {
                     || t.port == 0
                 {
                     st.cdp = None;
-                    publish_open(notify_hwnd, &t.id, None);
-                    continue;
+                    continue; // tên hội thoại đang mở do luồng start_page_watcher lo
                 }
                 match step(t, &a, &cfg.connection, st, notify_hwnd) {
                     Ok(()) => st.last_err.clear(),
@@ -2830,7 +2893,7 @@ fn handle(
         if nurt {
             nurture::update(&t.id, &c.name, |x| x.stopped = format!("khách nhắn từ khóa \"{k}\" — bạn nên tự liên hệ"));
         }
-        st.paused.insert(name_key(&c.name), (Instant::now(), format!("Khách nhắn từ khóa \"{k}\"")));
+        pause(st, &t.id, &c.name, format!("Khách nhắn từ khóa \"{k}\""));
         log(&format!("Trợ lý AI [{}]: \"{}\" có từ khóa chuyển người thật — tạm dừng 12 giờ", t.name, c.name));
         push_event(
             hwnd,
@@ -2950,7 +3013,7 @@ fn handle(
         if nurt {
             nurture::update(&t.id, &c.name, |x| x.stopped = format!("bàn giao cho bạn: {reason}"));
         }
-        st.paused.insert(name_key(&c.name), (Instant::now(), reason));
+        pause(st, &t.id, &c.name, reason);
         log(&format!("Trợ lý AI [{}]: \"{}\" cần người thật: {} — tạm dừng 12 giờ", t.name, c.name, out.handoff_reason));
         push_event(
             hwnd,

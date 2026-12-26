@@ -764,7 +764,7 @@ pub fn open(owner: HWND, accounts: Vec<(String, String)>, selected: Option<Strin
         RegisterClassExW(&wc);
 
         let dpi = GetDpiForWindow(owner).max(96);
-        let sc = dpi as f32 / 96.0;
+        let sc = crate::page::fit(owner, dpi, CW, CH);
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
         let mut r = rc(0, 0, s(sc, CW), s(sc, CH));
         AdjustWindowRectExForDpi(&mut r, style, 0, WS_EX_DLGMODALFRAME, dpi);
@@ -938,8 +938,7 @@ pub fn open(owner: HWND, accounts: Vec<(String, String)>, selected: Option<Strin
             }
         });
 
-        EnableWindow(owner, 0);
-        ShowWindow(dlg, SW_SHOW);
+        crate::page::attach(dlg, owner);
         SetFocus(paste);
 
         let mut msg: MSG = std::mem::zeroed();
@@ -965,8 +964,7 @@ pub fn open(owner: HWND, accounts: Vec<(String, String)>, selected: Option<Strin
                 DispatchMessageW(&msg);
             }
         }
-        EnableWindow(owner, 1);
-        SetForegroundWindow(owner);
+        crate::page::detach(dlg, owner);
         DestroyWindow(dlg);
         DLG.with(|d| d.borrow_mut().take())
             .map(|d| {

@@ -124,7 +124,7 @@ impl App {
         self.hits.clear();
         let mut cv = Canvas::new(hdc);
 
-        if self.cfg.sidebar_collapsed {
+        if self.collapsed() {
             self.paint_sidebar_collapsed(&mut cv, &cr);
         } else {
             self.paint_sidebar_full(&mut cv, &cr, hdc);

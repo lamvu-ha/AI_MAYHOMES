@@ -1,4 +1,8 @@
-//! Theo dõi tin nhắn mới của từng phiên Zalo bằng UI Automation (chạy ở luồng riêng).
+//! Theo dõi tin nhắn mới của từng phiên.
+//!
+//! Zalo Web và WhatsApp Web: bot::start_page_watcher đọc danh sách hội thoại qua DevTools, `ListState` so với lần trước.
+//! Phiên không đọc được qua DevTools (trang Zalo OA, không mở được cổng): đọc cửa sổ bằng UI Automation ở luồng riêng.
+//! UI Automation bắt Chrome dựng cây trợ năng cho cả trang (chậm), nên chỉ dùng khi không còn cách nào khác.
 //!
 //! Cách làm: đọc các dòng chữ trong cột danh sách hội thoại (bên trái cửa sổ Zalo),
 //! chuẩn hóa (bỏ giờ, số) rồi so với lần đọc trước. Dòng mới xuất hiện = có tin mới.
@@ -52,6 +56,90 @@ pub fn set_targets(t: Vec<Target>) {
 
 pub fn take_events() -> Vec<Event> {
     shared().lock().map(|mut s| std::mem::take(&mut s.events)).unwrap_or_default()
+}
+
+/// Đưa tin mới vào hàng chờ và báo cửa sổ chính (dùng chung cho cả hai cách theo dõi).
+pub fn push(notify_hwnd: isize, events: Vec<Event>) {
+    if let Ok(mut s) = shared().lock() {
+        s.events.extend(events);
+    }
+    unsafe {
+        let _ = PostMessageW(HWND(notify_hwnd as *mut _), WM_WATCH_EVENT, WPARAM(0), LPARAM(0));
+    }
+}
+
+// ---------------- so danh sách hội thoại đọc qua DevTools (bot::start_page_watcher) ----------------
+
+/// Một dòng trong danh sách hội thoại.
+pub struct Row<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    pub unread: u32,
+    pub preview: &'a str,
+}
+
+/// Những gì đã thấy trong danh sách hội thoại của một tài khoản.
+#[derive(Default)]
+pub struct ListState {
+    /// id hội thoại -> (số tin chưa đọc, dòng xem trước)
+    seen: HashMap<String, (u32, String)>,
+    reads: u32,
+}
+
+impl ListState {
+    /// ~60 giây đầu (24 lần × 2,5 s) Zalo còn tải và sắp xếp lại danh sách: chỉ ghi nhớ.
+    const WARM_UP: u32 = 24;
+
+    /// Trả về (tên hội thoại, nội dung) của các tin mới. `active` = người dùng đang xem, không cần báo.
+    pub fn update(&mut self, rows: &[Row], active: bool) -> Vec<(String, String)> {
+        if rows.is_empty() {
+            return vec![];
+        }
+        self.reads = self.reads.saturating_add(1);
+        // danh sách ảo: cuộn xuống thì hiện toàn hội thoại lạ, không phải tin mới
+        let known = rows.iter().filter(|r| self.seen.contains_key(r.id)).count();
+        let scrolled = rows.len() > 4 && known * 2 < rows.len();
+        let quiet = active || scrolled || self.reads <= Self::WARM_UP;
+        // hội thoại có tin mới nhảy lên trên các hội thoại đã biết. Hội thoại lạ nằm DƯỚI cùng chỉ là dòng cũ vừa lộ ra
+        // (phóng to cửa sổ, cuộn một chút), không phải tin mới
+        let last_known = rows.iter().rposition(|r| self.seen.contains_key(r.id)).unwrap_or(0);
+        let mut out = vec![];
+        for (i, r) in rows.iter().enumerate() {
+            let new = match self.seen.get(r.id) {
+                None => i <= last_known,
+                // cùng nội dung thì phải tăng số chưa đọc mới là tin mới (dấu chưa đọc của Zalo có lúc chớp tắt)
+                Some((u, p)) => !same_preview(p, r.preview) || (*u > 0 && r.unread > *u),
+            };
+            if !quiet && new && r.unread > 0 && !is_mine(r.preview) {
+                out.push((r.name.to_string(), r.preview.to_string()));
+            }
+            self.seen.insert(r.id.to_string(), (r.unread, r.preview.to_string()));
+        }
+        out
+    }
+}
+
+/// Hai dòng xem trước là cùng một tin: Zalo cắt ngắn ("Cho em hỏi…") theo bề rộng cửa sổ, đổi cỡ cửa sổ là chữ đổi.
+fn same_preview(a: &str, b: &str) -> bool {
+    fn cut(s: &str) -> Option<&str> {
+        let s = s.trim();
+        s.strip_suffix("...").or_else(|| s.strip_suffix('…')).map(|x| x.trim_end())
+    }
+    if a.trim() == b.trim() {
+        return true;
+    }
+    match (cut(a), cut(b)) {
+        (Some(x), Some(y)) => x.starts_with(y) || y.starts_with(x),
+        (Some(x), None) => b.trim().starts_with(x),
+        (None, Some(y)) => a.trim().starts_with(y),
+        (None, None) => false,
+    }
+}
+
+/// Dòng xem trước là tin do chính mình gửi.
+fn is_mine(preview: &str) -> bool {
+    let t = preview.trim_start();
+    t.starts_with("Bạn:") || t.starts_with("Bạn :") || t.starts_with("You:")
 }
 
 struct Line {
@@ -208,10 +296,7 @@ pub fn start(notify_hwnd: isize) {
                 let real: Vec<usize> = new_idx
                     .iter()
                     .copied()
-                    .filter(|&i| {
-                        let t = lines[i].text.trim_start();
-                        !(t.starts_with("Bạn:") || t.starts_with("Bạn :") || t.starts_with("You:"))
-                    })
+                    .filter(|&i| !is_mine(&lines[i].text))
                     .collect();
                 if !new_idx.is_empty() && new_idx.len() <= 4 && !real.is_empty() {
                     let i = real[0];
@@ -234,11 +319,82 @@ pub fn start(notify_hwnd: isize) {
                 st.remember(&lines);
             }
             if !new_events.is_empty() {
-                if let Ok(mut s) = shared().lock() {
-                    s.events.extend(new_events);
-                }
-                let _ = PostMessageW(HWND(notify_hwnd as *mut _), WM_WATCH_EVENT, WPARAM(0), LPARAM(0));
+                push(notify_hwnd, new_events);
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row<'a>(id: &'a str, unread: u32, preview: &'a str) -> Row<'a> {
+        Row { id, name: id, unread, preview }
+    }
+
+    fn warmed(rows: &[Row]) -> ListState {
+        let mut l = ListState::default();
+        for _ in 0..=ListState::WARM_UP {
+            assert!(l.update(rows, false).is_empty(), "lúc mới mở không được báo tin cũ");
+        }
+        l
+    }
+
+    #[test]
+    fn reports_only_new_incoming() {
+        let base = || vec![row("a", 0, "chào em"), row("b", 2, "ok"), row("c", 0, "Bạn: dạ"), row("d", 0, "x"), row("e", 0, "y")];
+        let mut l = warmed(&base());
+        let mut r = base();
+        r[0] = row("a", 1, "căn này giá sao");
+        assert_eq!(l.update(&r, false), vec![("a".to_string(), "căn này giá sao".to_string())]);
+        assert!(l.update(&r, false).is_empty(), "không báo lại tin đã báo");
+        r[0] = row("a", 0, "căn này giá sao"); // đã đọc trên điện thoại
+        assert!(l.update(&r, false).is_empty());
+        r[2] = row("c", 0, "Bạn: em gửi anh"); // tin mình gửi
+        assert!(l.update(&r, false).is_empty());
+        r[1] = row("b", 2, "còn không em"); // số chưa đọc giữ nguyên ("5+") nhưng nội dung đổi
+        assert_eq!(l.update(&r, false).len(), 1);
+        r.insert(0, row("khách mới", 1, "alo")); // hội thoại chưa từng thấy
+        assert_eq!(l.update(&r, false), vec![("khách mới".to_string(), "alo".to_string())]);
+    }
+
+    #[test]
+    fn resizing_shortens_previews_but_is_not_new_mail() {
+        let wide = || vec![row("a", 1, "Nam: Cho em hỏi căn hai phòng ngủ còn không ạ"), row("b", 2, "Hoa: Anh ơi gửi em bảng giá mới nh..."), row("c", 0, "ok")];
+        let narrow = [row("a", 1, "Nam: Cho em hỏi..."), row("b", 2, "Hoa: Anh ơi…"), row("c", 0, "ok")];
+        let mut l = warmed(&wide());
+        assert!(l.update(&narrow, false).is_empty(), "thu hẹp");
+        assert!(l.update(&wide(), false).is_empty(), "mở rộng lại");
+        let mut r = wide();
+        r[2] = row("c", 1, "ok"); // dấu chưa đọc chớp lên, nội dung y nguyên
+        assert!(l.update(&r, false).is_empty());
+        r[1] = row("b", 3, "Hoa: Anh ơi còn đó không..."); // tin mới thật
+        assert_eq!(l.update(&r, false).len(), 1);
+        r[0] = row("a", 2, "Nam: Cho em hỏi căn hai phòng ngủ còn không ạ"); // nhắn lại y câu cũ
+        assert_eq!(l.update(&r, false).len(), 1);
+    }
+
+    #[test]
+    fn enlarging_the_window_is_not_new_mail() {
+        let base = || vec![row("a", 0, "1"), row("b", 2, "2"), row("c", 0, "3"), row("d", 1, "4")];
+        let mut l = warmed(&base());
+        let mut r = base();
+        r.extend([row("cũ 1", 3, "tin hôm qua"), row("cũ 2", 1, "tin tuần trước"), row("cũ 3", 0, "x")]);
+        assert!(l.update(&r, false).is_empty(), "cửa sổ to ra, lộ thêm hội thoại cũ chưa đọc");
+        // đúng lúc đó có khách mới nhắn: vẫn phải báo
+        r.insert(0, row("khách mới", 1, "alo"));
+        r.push(row("cũ 4", 5, "y"));
+        assert_eq!(l.update(&r, false), vec![("khách mới".to_string(), "alo".to_string())]);
+    }
+
+    #[test]
+    fn quiet_when_watching_or_scrolled() {
+        let base = [row("a", 0, "1"), row("b", 0, "2"), row("c", 0, "3"), row("d", 0, "4"), row("e", 0, "5")];
+        let mut l = warmed(&base);
+        assert!(l.update(&[row("a", 1, "mới")], true).is_empty(), "đang xem thì không báo");
+        assert!(l.update(&[row("a", 1, "mới")], false).is_empty(), "rời đi cũng không báo lại tin đã thấy");
+        let far = [row("p", 1, "1"), row("q", 3, "2"), row("r", 0, "3"), row("s", 1, "4"), row("t", 0, "5")];
+        assert!(l.update(&far, false).is_empty(), "cuộn danh sách không phải tin mới");
+    }
 }

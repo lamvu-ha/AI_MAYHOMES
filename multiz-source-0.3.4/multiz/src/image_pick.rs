@@ -248,7 +248,7 @@ pub fn pick(owner: HWND, project_id: &str, project_name: &str, preset: &[String]
         RegisterClassExW(&wc);
 
         let dpi = GetDpiForWindow(owner).max(96);
-        let sc = dpi as f32 / 96.0;
+        let sc = crate::page::fit(owner, dpi, CW, CH);
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
         let mut r = rc(0, 0, s(sc, CW), s(sc, CH));
         AdjustWindowRectExForDpi(&mut r, style, 0, WS_EX_DLGMODALFRAME, dpi);
@@ -333,8 +333,7 @@ pub fn pick(owner: HWND, project_id: &str, project_name: &str, preset: &[String]
         rebuild(&mut p);
         PK.with(|pk| *pk.borrow_mut() = Some(p));
 
-        EnableWindow(owner, 0);
-        ShowWindow(dlg, SW_SHOW);
+        crate::page::attach(dlg, owner);
         SetFocus(filter);
         let mut m: MSG = std::mem::zeroed();
         loop {
@@ -358,8 +357,7 @@ pub fn pick(owner: HWND, project_id: &str, project_name: &str, preset: &[String]
                 DispatchMessageW(&m);
             }
         }
-        EnableWindow(owner, 1);
-        SetForegroundWindow(owner);
+        crate::page::detach(dlg, owner);
         DestroyWindow(dlg);
         let p = PK.with(|pk| pk.borrow_mut().take())?;
         DeleteObject(p.font as _);

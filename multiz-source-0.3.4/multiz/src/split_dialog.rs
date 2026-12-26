@@ -600,7 +600,6 @@ pub fn open(owner: HWND, total: usize, batch: &str, accs: Vec<AccInfo>) -> Optio
         let mut mi: MONITORINFO = std::mem::zeroed();
         mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
         GetMonitorInfoW(mon, &mut mi);
-        #[allow(unused_mut)]
         let mut work = mi.rcWork;
         // thử bố cục màn hình nhỏ trên máy lớn: SPLIT_TEST_WORK="1920x1040" (chỉ trong bài kiểm tra)
         #[cfg(test)]
@@ -609,6 +608,12 @@ pub fn open(owner: HWND, total: usize, batch: &str, accs: Vec<AccInfo>) -> Optio
             Some((a.trim().parse::<i32>().ok()?, b.trim().parse::<i32>().ok()?))
         }) {
             work = rc(work.left, work.top, work.left + tw, work.top + th);
+        }
+        // hiện trong app: chỗ có được là khung bên phải (cộng viền cửa sổ, vì viền sẽ được bỏ khi thành trang)
+        if let Some((rw, rh)) = crate::page::room(owner) {
+            let mut e = rc(0, 0, 0, 0);
+            AdjustWindowRectExForDpi(&mut e, style, 0, WS_EX_DLGMODALFRAME, dpi);
+            work = rc(work.left, work.top, work.left + rw + e.right - e.left, work.top + rh + e.bottom - e.top);
         }
         let (work_w, work_h) = (work.right - work.left, work.bottom - work.top);
         // phần khung (thanh tiêu đề, viền) của cửa sổ, tính theo điểm ảnh thật
@@ -884,8 +889,7 @@ pub fn open(owner: HWND, total: usize, batch: &str, accs: Vec<AccInfo>) -> Optio
             }
         });
 
-        EnableWindow(owner, 0);
-        ShowWindow(dlg, SW_SHOW);
+        crate::page::attach(dlg, owner);
 
         let mut msg: MSG = std::mem::zeroed();
         loop {
@@ -924,8 +928,7 @@ pub fn open(owner: HWND, total: usize, batch: &str, accs: Vec<AccInfo>) -> Optio
                 show_focused(panel);
             }
         }
-        EnableWindow(owner, 1);
-        SetForegroundWindow(owner);
+        crate::page::detach(dlg, owner);
         DestroyWindow(dlg);
         DLG.with(|d| d.borrow_mut().take()).and_then(|d| {
             DeleteObject(d.font as _);

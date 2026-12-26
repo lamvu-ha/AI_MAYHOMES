@@ -1,4 +1,5 @@
-//! Hộp thoại "Trợ lý AI": Kết nối AI / Khi nào trả lời / Nội dung trả lời / Giọng nhắn / Chăm khách chủ động.
+//! Trang "Trợ lý AI": Cơ bản (6 mục hay dùng) / Chăm khách chủ động / Nâng cao (Khi nào trả lời, Nội dung trả lời,
+//! Giọng nhắn, Kết nối AI).
 //! Trang "Kết nối AI" dùng chung; các trang còn lại riêng cho tài khoản đang chọn.
 
 use std::cell::RefCell;
@@ -16,6 +17,9 @@ use crate::ai::{self, AccountAi, AiConfig, Mode, Schedule};
 use crate::gfx::*;
 use crate::util::{log, w};
 
+#[path = "ai_copy.rs"]
+mod copy;
+
 // kiểu STATIC (winuser.h); windows-sys để chúng trong feature SystemServices nên khai báo tại đây
 const SS_LEFT: u32 = 0x0000;
 const SS_NOPREFIX: u32 = 0x0080;
@@ -28,11 +32,32 @@ const ID_PROJECTS: i32 = 1005;
 const ID_IMAGES: i32 = 1006;
 const ID_CONTACTS: i32 = 1007;
 const ID_BROADCAST: i32 = 1008;
+const ID_COPY: i32 = 1009;
 
-const TABS: [&str; 5] = ["Kết nối AI", "Khi nào trả lời", "Nội dung trả lời", "Giọng nhắn", "Chăm khách chủ động"];
-/// chỉ số trang theo thứ tự tab
+// các trang
+const P_CONN: usize = 0;
+const P_WHEN: usize = 1;
+const P_CONTENT: usize = 2;
 const P_STYLE: usize = 3;
 pub const P_NURTURE: usize = 4;
+pub const P_BASIC: usize = 5;
+/// Hàng tab thường thấy; bấm "Nâng cao" thì đổi sang TABS_MORE.
+const TABS_MAIN: [(usize, &str); 3] = [(P_BASIC, "Cơ bản"), (P_NURTURE, "Chăm khách chủ động"), (P_WHEN, "Nâng cao  ›")];
+const TABS_MORE: [(usize, &str); 5] = [
+    (P_BASIC, "‹  Cơ bản"),
+    (P_WHEN, "Khi nào trả lời"),
+    (P_CONTENT, "Nội dung trả lời"),
+    (P_STYLE, "Giọng nhắn"),
+    (P_CONN, "Kết nối AI"),
+];
+
+fn tabs_for(page: usize) -> &'static [(usize, &'static str)] {
+    if page == P_BASIC || page == P_NURTURE {
+        &TABS_MAIN
+    } else {
+        &TABS_MORE
+    }
+}
 const DAYS: [&str; 7] = ["T2", "T3", "T4", "T5", "T6", "T7", "CN"];
 const THINK: [&str; 5] = ["Mặc định của model", "off", "low", "medium", "high"];
 const ADDRESS: [&str; 4] = ["em - anh/chị", "mình - bạn", "tôi - quý khách", "em - quý khách"];
@@ -60,8 +85,12 @@ struct Dlg {
     ctls: Vec<(HWND, usize)>,
     notes: Vec<HWND>,
     tab_rects: Vec<RECT>,
+    dlg: HWND,
     account_id: String,
+    account_name: String,
     cfg: AiConfig,
+    /// nội dung các ô lúc mới mở, để biết có thay đổi chưa lưu
+    opened: String,
     // trang 0
     url: HWND,
     model: HWND,
@@ -252,21 +281,31 @@ const STATE_UNCHECKED: u32 = 1 << 12;
 
 /// Đổ mọi dự án vào danh sách có ô tích, tích sẵn các dự án trong `checked`.
 unsafe fn fill_projects(list: HWND, ids: &mut Vec<String>, checked: &[String]) {
+    fill_checks(list, crate::database_du_an::project_names(), ids, checked);
+}
+
+/// Đổ các dòng (id, chữ hiện) vào danh sách có ô tích, tích sẵn các id trong `checked`.
+unsafe fn fill_checks(list: HWND, rows: Vec<(String, String)>, ids: &mut Vec<String>, checked: &[String]) {
     SendMessageW(list, LVM_DELETEALLITEMS, 0, 0);
     ids.clear();
-    for (row, (id, name)) in crate::database_du_an::project_names().into_iter().enumerate() {
+    for (row, (id, name)) in rows.into_iter().enumerate() {
         let mut t = w(&name);
         let mut it: LVITEMW = std::mem::zeroed();
         it.mask = LVIF_TEXT;
         it.iItem = row as i32;
         it.pszText = t.as_mut_ptr();
         let r = SendMessageW(list, LVM_INSERTITEMW, 0, &it as *const _ as LPARAM);
-        let mut st: LVITEMW = std::mem::zeroed();
-        st.stateMask = LVIS_STATEIMAGEMASK_;
-        st.state = if checked.contains(&id) { STATE_CHECKED } else { STATE_UNCHECKED };
-        SendMessageW(list, LVM_SETITEMSTATE, r as WPARAM, &st as *const _ as LPARAM);
+        set_check(list, r as usize, checked.contains(&id));
         ids.push(id);
     }
+}
+
+/// Tích / bỏ tích một dòng (`usize::MAX` = mọi dòng).
+unsafe fn set_check(list: HWND, row: usize, on: bool) {
+    let mut st: LVITEMW = std::mem::zeroed();
+    st.stateMask = LVIS_STATEIMAGEMASK_;
+    st.state = if on { STATE_CHECKED } else { STATE_UNCHECKED };
+    SendMessageW(list, LVM_SETITEMSTATE, row, &st as *const _ as LPARAM);
 }
 
 /// Nút "Kho ảnh…": menu các dự án kèm số ảnh (dự án đang tích có dấu ✓), chọn để mở kho ảnh — xem AI có ảnh gì,
@@ -324,6 +363,25 @@ unsafe fn show_page(d: &mut Dlg, page: usize) {
     d.page = page;
     for (h, p) in &d.ctls {
         ShowWindow(*h, if *p == page || *p == 99 { SW_SHOW } else { SW_HIDE });
+    }
+    // vùng bấm các tab
+    d.tab_rects.clear();
+    let mut tx = LX;
+    let hdc = GetDC(d.dlg);
+    for (_, t) in tabs_for(page) {
+        let wd = (text_width(hdc, t, d.font) as f32 / d.sc) as i32 + 28;
+        d.tab_rects.push(rc(s(d.sc, tx), s(d.sc, 54), s(d.sc, tx + wd), s(d.sc, 88)));
+        tx += wd + 8;
+    }
+    ReleaseDC(d.dlg, hdc);
+    sync_hours(d);
+}
+
+/// Khung giờ và ngày làm việc chỉ có tác dụng khi AI chạy theo giờ, hoặc có tin nhắn ngoài giờ: không dùng tới thì làm mờ.
+unsafe fn sync_hours(d: &Dlg) {
+    let used = Schedule::ALL[cur_sel(d.schedule).min(2)] != Schedule::Always || !get_text(d.away).trim().is_empty();
+    for h in [d.from, d.to].iter().chain(&d.days) {
+        EnableWindow(*h, used as i32);
     }
 }
 
@@ -392,11 +450,11 @@ unsafe fn collect(d: &Dlg) -> Result<AiConfig, (usize, String)> {
     let c = &mut cfg.connection;
     c.ollama_url = get_text(d.url).trim().trim_end_matches('/').to_string();
     if !c.ollama_url.starts_with("http://") {
-        return Err((0, "Địa chỉ Ollama phải bắt đầu bằng http:// (ví dụ http://127.0.0.1:11434).".into()));
+        return Err((P_CONN, "Địa chỉ Ollama phải bắt đầu bằng http:// (ví dụ http://127.0.0.1:11434).".into()));
     }
     c.model = get_text(d.model).trim().to_string();
     if c.model.is_empty() {
-        return Err((0, "Hãy chọn mô hình AI.".into()));
+        return Err((P_CONN, "Hãy chọn mô hình AI.".into()));
     }
     c.think = match cur_sel(d.think) {
         0 => String::new(),
@@ -404,15 +462,15 @@ unsafe fn collect(d: &Dlg) -> Result<AiConfig, (usize, String)> {
     };
     c.temperature = match get_text(d.temp).trim().replace(',', ".").parse::<f32>() {
         Ok(v) if (0.0..=2.0).contains(&v) => v,
-        _ => return Err((0, "Độ sáng tạo phải là số từ 0 đến 1 (ví dụ 0.7).".into())),
+        _ => return Err((P_CONN, "Độ sáng tạo phải là số từ 0 đến 1 (ví dụ 0.7).".into())),
     };
     c.top_p = match get_text(d.top_p).trim().replace(',', ".").parse::<f32>() {
         Ok(v) if v > 0.0 && v <= 1.0 => v,
-        _ => return Err((0, "Top-P phải là số lớn hơn 0 và không quá 1 (ví dụ 0.9).".into())),
+        _ => return Err((P_CONN, "Top-P phải là số lớn hơn 0 và không quá 1 (ví dụ 0.9).".into())),
     };
     c.repeat_penalty = match get_text(d.repeat).trim().replace(',', ".").parse::<f32>() {
         Ok(v) if (1.0..=2.0).contains(&v) => v,
-        _ => return Err((0, "Phạt lặp từ phải là số từ 1 đến 2 (1 = tắt, ví dụ 1.1).".into())),
+        _ => return Err((P_CONN, "Phạt lặp từ phải là số từ 1 đến 2 (1 = tắt, ví dụ 1.1).".into())),
     };
     c.max_tokens = num(d.max_tokens, 400, 8192).max(16);
     c.timeout_secs = num(d.timeout, 120, 1800).max(10);
@@ -425,10 +483,10 @@ unsafe fn collect(d: &Dlg) -> Result<AiConfig, (usize, String)> {
     c.cloud_fallback = checked(d.or_fallback);
     if c.provider == ai::PROVIDER_OPENROUTER {
         if c.openrouter_key.is_empty() {
-            return Err((0, "Nhập API key OpenRouter (tạo ở openrouter.ai → Keys).".into()));
+            return Err((P_CONN, "Nhập API key OpenRouter (tạo ở openrouter.ai → Keys).".into()));
         }
         if c.openrouter_model.is_empty() {
-            return Err((0, "Chọn model OpenRouter (bấm \"Kiểm tra kết nối\" để lấy danh sách).".into()));
+            return Err((P_CONN, "Chọn model OpenRouter (bấm \"Kiểm tra kết nối\" để lấy danh sách).".into()));
         }
     }
 
@@ -441,7 +499,7 @@ unsafe fn collect(d: &Dlg) -> Result<AiConfig, (usize, String)> {
     a.hours_from = get_text(d.from).trim().to_string();
     a.hours_to = get_text(d.to).trim().to_string();
     if !ai::valid_hhmm(&a.hours_from) || !ai::valid_hhmm(&a.hours_to) {
-        return Err((1, "Khung giờ làm việc phải có dạng HH:MM, ví dụ 08:00 và 17:30.".into()));
+        return Err((P_BASIC, "Khung giờ làm việc phải có dạng HH:MM, ví dụ 08:00 và 17:30.".into()));
     }
     for (i, h) in d.days.iter().enumerate() {
         a.days[i] = checked(*h);
@@ -453,7 +511,7 @@ unsafe fn collect(d: &Dlg) -> Result<AiConfig, (usize, String)> {
     a.ignore_chats = get_text(d.ignore).lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
     a.handoff_keywords = ai::split_list(&get_text(d.handoff));
     if a.mode != Mode::Off && !a.reply_private && !a.reply_group_mention {
-        return Err((1, "Hãy chọn ít nhất một loại tin để trả lời (cá nhân hoặc nhóm).".into()));
+        return Err((P_WHEN, "Hãy chọn ít nhất một loại tin để trả lời (cá nhân hoặc nhóm).".into()));
     }
 
     a.project_ids = checked_projects(d.project, &d.project_ids);
@@ -469,7 +527,7 @@ unsafe fn collect(d: &Dlg) -> Result<AiConfig, (usize, String)> {
     a.away_message = get_text(d.away).trim().to_string();
     a.signature = get_text(d.signature).trim().to_string();
     if a.mode != Mode::Off && a.persona.is_empty() {
-        return Err((2, "Hãy viết vai trò & hướng dẫn cho AI trước khi bật.".into()));
+        return Err((P_CONTENT, "Hãy viết vai trò & hướng dẫn cho AI trước khi bật.".into()));
     }
     a.seller_info = get_text(d.seller).trim().to_string();
     a.examples = get_text(d.examples).trim().to_string();
@@ -501,10 +559,76 @@ unsafe fn collect(d: &Dlg) -> Result<AiConfig, (usize, String)> {
     Ok(cfg)
 }
 
+/// Nội dung mọi ô nhập / ô tích hiện tại, gộp thành một chuỗi để so sánh.
+unsafe fn snapshot(d: &Dlg) -> String {
+    let mut out = String::new();
+    for (h, _) in &d.ctls {
+        let mut cls = [0u16; 32];
+        let n = GetClassNameW(*h, cls.as_mut_ptr(), 32).max(0) as usize;
+        match String::from_utf16_lossy(&cls[..n]).to_ascii_lowercase().as_str() {
+            "button" => out.push(if checked(*h) { '1' } else { '0' }),
+            "edit" | "combobox" => out.push_str(&get_text(*h)),
+            _ => {}
+        }
+        out.push('\u{1}');
+    }
+    out + &checked_projects(d.project, &d.project_ids).join(",")
+}
+
+/// Rời trang (nút Quay lại, Esc, bấm chỗ khác trong app): còn thay đổi chưa lưu thì hỏi, không lặng lẽ bỏ mất.
+unsafe fn ask_close(hwnd: HWND) {
+    let dirty = DLG.with(|d| d.try_borrow().ok().and_then(|d| d.as_ref().map(|d| snapshot(d) != d.opened))).unwrap_or(false);
+    if dirty {
+        let t = w("Bạn có thay đổi chưa lưu ở Trợ lý AI.\n\nLưu lại trước khi rời trang?");
+        let c = w("Trợ lý AI");
+        match MessageBoxW(hwnd, t.as_ptr(), c.as_ptr(), MB_YESNOCANCEL | MB_ICONQUESTION) {
+            IDYES => {
+                do_save(hwnd);
+                // có ô nhập sai thì chưa lưu được: ở lại trang để sửa
+                if DLG.with(|d| d.borrow().as_ref().map(|d| d.done).unwrap_or(true)) {
+                    crate::page::touch();
+                } else {
+                    crate::page::stay();
+                }
+                return;
+            }
+            IDNO => crate::page::touch(),
+            _ => {
+                crate::page::stay();
+                return;
+            }
+        }
+    }
+    DLG.with(|d| {
+        if let Some(d) = d.borrow_mut().as_mut() {
+            d.done = true;
+        }
+    });
+}
+
+/// Báo ô nhập sai và mở đúng trang có ô đó.
+unsafe fn show_error(hwnd: HWND, page: usize, msg: &str) {
+    DLG.with(|d| {
+        if let Some(d) = d.borrow_mut().as_mut() {
+            show_page(d, page);
+        }
+    });
+    InvalidateRect(hwnd, null(), 1);
+    let t = w(msg);
+    let c = w("Trợ lý AI");
+    MessageBoxW(hwnd, t.as_ptr(), c.as_ptr(), MB_OK | MB_ICONWARNING);
+}
+
 unsafe fn do_save(hwnd: HWND) {
     let res = DLG.with(|d| d.borrow().as_ref().map(|d| collect(d)));
     match res {
-        Some(Ok(cfg)) => {
+        Some(Ok(new)) => {
+            // chỉ ghi phần kết nối và tài khoản này lên bản mới nhất trên đĩa: trong lúc trang đang mở, tài khoản khác có
+            // thể đã được đổi (sao chép cấu hình, nút "Tắt AI")
+            let id = DLG.with(|d| d.borrow().as_ref().map(|d| d.account_id.clone())).unwrap_or_default();
+            let mut cfg = AiConfig::load();
+            cfg.connection = new.connection.clone();
+            cfg.accounts.insert(id.clone(), new.account(&id));
             cfg.save();
             log("Đã lưu cấu hình trợ lý AI");
             DLG.with(|d| {
@@ -515,17 +639,7 @@ unsafe fn do_save(hwnd: HWND) {
                 }
             });
         }
-        Some(Err((page, msg))) => {
-            DLG.with(|d| {
-                if let Some(d) = d.borrow_mut().as_mut() {
-                    show_page(d, page);
-                }
-            });
-            InvalidateRect(hwnd, null(), 1);
-            let t = w(&msg);
-            let c = w("Trợ lý AI");
-            MessageBoxW(hwnd, t.as_ptr(), c.as_ptr(), MB_OK | MB_ICONWARNING);
-        }
+        Some(Err((page, msg))) => show_error(hwnd, page, &msg),
         None => {}
     }
 }
@@ -550,11 +664,12 @@ unsafe extern "system" fn dlg_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                             0x111827,
                             DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
                         );
+                        let tabs = tabs_for(d.page);
                         for (i, r) in d.tab_rects.iter().enumerate() {
-                            let active = i == d.page;
+                            let active = tabs[i].0 == d.page;
                             cv.text(
                                 *r,
-                                TABS[i],
+                                tabs[i].1,
                                 d.font,
                                 if active { 0x4F46E5 } else { 0x6B7280 },
                                 DT_SINGLELINE | DT_VCENTER | DT_CENTER,
@@ -581,8 +696,9 @@ unsafe extern "system" fn dlg_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             DLG.with(|d| {
                 if let Some(d) = d.borrow_mut().as_mut() {
                     if let Some(i) = d.tab_rects.iter().position(|r| contains(r, x, y)) {
-                        if i != d.page {
-                            show_page(d, i);
+                        let to = tabs_for(d.page)[i].0;
+                        if to != d.page {
+                            show_page(d, to);
                             changed = true;
                         }
                     }
@@ -615,8 +731,26 @@ unsafe extern "system" fn dlg_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_COMMAND => {
             let id = (wp & 0xFFFF) as i32;
+            if ((wp >> 16) & 0xFFFF) as u32 == CBN_SELCHANGE {
+                DLG.with(|d| {
+                    if let Some(d) = d.try_borrow().ok().as_ref().and_then(|d| d.as_ref()) {
+                        if d.schedule == lp as HWND {
+                            sync_hours(d);
+                        }
+                    }
+                });
+                return 0;
+            }
             match id {
                 ID_SAVE => do_save(hwnd),
+                ID_COPY => {
+                    let got = DLG.with(|d| d.borrow().as_ref().map(|d| (collect(d), d.account_id.clone(), d.account_name.clone())));
+                    match got {
+                        Some((Ok(cfg), acc, name)) => copy::open(hwnd, &acc, &name, cfg.account(&acc)),
+                        Some((Err((page, msg)), ..)) => show_error(hwnd, page, &msg),
+                        None => {}
+                    }
+                }
                 ID_CANCEL => DLG.with(|d| {
                     if let Some(d) = d.borrow_mut().as_mut() {
                         d.done = true;
@@ -676,11 +810,7 @@ unsafe extern "system" fn dlg_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             0
         }
         WM_CLOSE => {
-            DLG.with(|d| {
-                if let Some(d) = d.borrow_mut().as_mut() {
-                    d.done = true;
-                }
-            });
+            ask_close(hwnd);
             0
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
@@ -688,7 +818,7 @@ unsafe extern "system" fn dlg_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 }
 
 /// Mở hộp thoại cho tài khoản `account_id`. Trả về Some(cấu hình mới) nếu người dùng bấm Lưu.
-/// Mở hộp thoại, sẵn trang `page` (1 = "Khi nào trả lời", `P_NURTURE` = "Chăm khách chủ động").
+/// Mở sẵn trang `page` (`P_BASIC` = "Cơ bản", `P_NURTURE` = "Chăm khách chủ động").
 pub fn open_page(owner: HWND, account_id: &str, account_name: &str, page: usize) -> Option<AiConfig> {
     unsafe {
         let hinst = GetModuleHandleW(null());
@@ -703,7 +833,7 @@ pub fn open_page(owner: HWND, account_id: &str, account_name: &str, page: usize)
         RegisterClassExW(&wc);
 
         let dpi = GetDpiForWindow(owner).max(96);
-        let sc = dpi as f32 / 96.0;
+        let sc = crate::page::fit(owner, dpi, CW, CH);
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
         let mut r = rc(0, 0, s(sc, CW), s(sc, CH));
         AdjustWindowRectExForDpi(&mut r, style, 0, WS_EX_DLGMODALFRAME, dpi);
@@ -735,8 +865,44 @@ pub fn open_page(owner: HWND, account_id: &str, account_name: &str, page: usize)
         let a = cfg.account(account_id);
         let mut b = Builder { dlg, hinst, font, sc, page: 0, ctls: vec![], notes: vec![] };
 
-        // ---------- trang 0: Kết nối AI (dùng chung) ----------
-        b.page = 0;
+        // ---------- Cơ bản: những mục hay phải đổi ----------
+        b.page = P_BASIC;
+        b.label("AI trả lời khách", LX, 104, LW);
+        let mode_labels: Vec<&str> = Mode::ALL.iter().map(|m| m.label()).collect();
+        let mode_idx = Mode::ALL.iter().position(|m| *m == a.mode).unwrap_or(0);
+        let mode = b.combo(&mode_labels, Some(mode_idx), "", false, FX, 104, FW);
+        b.note("Mới dùng thì nên bắt đầu bằng \"Chỉ gợi ý\".", FX, 136, FW, 22);
+        b.label("Dự án đang bán", LX, 170, LW);
+        b.note("AI lấy giá, chính sách và ảnh từ các dự án được tích", LX, 198, LW - 20, 40);
+        let project = b.checklist(FX, 170, 300, 92);
+        let mut project_ids = vec![];
+        fill_projects(project, &mut project_ids, &a.project_ids);
+        b.button("Quản lý…", FX + 310, 170, 120, ID_PROJECTS);
+        b.button("Kho ảnh…", FX + 310, 208, 120, ID_IMAGES);
+        b.label("Cách xưng hô", LX, 280, LW);
+        let addr_idx = ADDRESS.iter().position(|x| *x == a.address_style);
+        let address = b.combo(&ADDRESS, addr_idx, &a.address_style, true, FX, 280, 260);
+        b.label("Giờ hoạt động", LX, 322, LW);
+        let sch_labels: Vec<&str> = Schedule::ALL.iter().map(|x| x.label()).collect();
+        let sch_idx = Schedule::ALL.iter().position(|x| *x == a.schedule).unwrap_or(0);
+        let schedule = b.combo(&sch_labels, Some(sch_idx), "", false, FX, 322, 260);
+        b.label("Giờ làm việc", LX, 360, LW);
+        let from = b.edit(&a.hours_from, FX, 360, 70);
+        b.label("đến", FX + 80, 360, 36);
+        let to = b.edit(&a.hours_to, FX + 120, 360, 70);
+        let mut days = vec![];
+        for (i, dname) in DAYS.iter().enumerate() {
+            days.push(b.check(dname, a.days[i], FX + i as i32 * 60, 394, 56));
+        }
+        b.label("Giới thiệu về bạn — AI dùng khi khách hỏi về người bán", LX, 434, CW - LX * 2);
+        let seller = b.edit_multi(&a.seller_info, LX, 462, CW - LX * 2, 84);
+        b.note("Ví dụ: Nam, 32 tuổi, làm môi giới từ 2018, chuyên The Global City, hỗ trợ khách vay ngân hàng.", LX, 550, CW - LX * 2, 22);
+        b.label("Chuyển cho người thật khi có", LX, 586, LW);
+        let handoff = b.edit(&a.handoff_keywords.join(", "), FX, 586, FW);
+        b.note("Gặp các từ này AI dừng và báo bạn. Cách nhau bằng dấu phẩy.", FX, 618, FW + 6, 22);
+
+        // ---------- Nâng cao: Kết nối AI (dùng chung) ----------
+        b.page = P_CONN;
         b.label("Địa chỉ Ollama", LX, 104, LW);
         let url = b.edit(&c.ollama_url, FX, 104, FW);
         b.label("Mô hình (model)", LX, 144, LW);
@@ -763,7 +929,7 @@ pub fn open_page(owner: HWND, account_id: &str, account_name: &str, page: usize)
         SendMessageW(or_key, EM_SETCUEBANNER, 1, cue.as_ptr() as LPARAM);
         b.label("Model OpenRouter", LX, 424, LW);
         let or_model = b.combo(&OR_HINTS, None, &c.openrouter_model, true, FX, 424, FW);
-        let or_fallback = b.check("OpenRouter lỗi (mất mạng, hết tiền…) thì dùng tạm Ollama trên máy", c.cloud_fallback, FX, 462, FW);
+        let or_fallback = b.check("OpenRouter lỗi (mất mạng, hết tiền…) thì tạm dùng Ollama", c.cloud_fallback, FX, 462, FW);
         b.button("Kiểm tra kết nối", FX, 500, 170, ID_TEST);
         let status = b.note("Bấm \"Kiểm tra kết nối\" để lấy danh sách mô hình (Ollama hoặc OpenRouter theo lựa chọn ở trên).", FX, 540, FW, 56);
         b.note(
@@ -776,104 +942,65 @@ pub fn open_page(owner: HWND, account_id: &str, account_name: &str, page: usize)
             76,
         );
 
-        // ---------- trang 1: Khi nào trả lời ----------
-        b.page = 1;
-        b.label("Chế độ", LX, 104, LW);
-        let mode_labels: Vec<&str> = Mode::ALL.iter().map(|m| m.label()).collect();
-        let mode_idx = Mode::ALL.iter().position(|m| *m == a.mode).unwrap_or(0);
-        let mode = b.combo(&mode_labels, Some(mode_idx), "", false, FX, 104, FW);
-        let private_ = b.check("Trả lời tin nhắn cá nhân (1-1)", a.reply_private, FX, 142, FW);
-        let group = b.check("Trả lời trong nhóm khi được @nhắc tên", a.reply_group_mention, FX, 170, FW);
-        b.label("Thời gian hoạt động", LX, 206, LW);
-        let sch_labels: Vec<&str> = Schedule::ALL.iter().map(|x| x.label()).collect();
-        let sch_idx = Schedule::ALL.iter().position(|x| *x == a.schedule).unwrap_or(0);
-        let schedule = b.combo(&sch_labels, Some(sch_idx), "", false, FX, 206, 300);
-        b.label("Khung giờ làm việc", LX, 246, LW);
-        let from = b.edit(&a.hours_from, FX, 246, 70);
-        b.label("đến", FX + 80, 246, 36);
-        let to = b.edit(&a.hours_to, FX + 120, 246, 70);
-        b.label("Ngày làm việc", LX, 284, LW);
-        let mut days = vec![];
-        for (i, dname) in DAYS.iter().enumerate() {
-            days.push(b.check(dname, a.days[i], FX + i as i32 * 60, 282, 56));
-        }
-        b.label("Chờ trước khi trả lời (giây)", LX, 322, LW);
-        let delay = b.edit(&a.delay_secs.to_string(), FX, 322, 80);
-        b.note("Nếu bạn tự trả lời trước, AI sẽ bỏ qua.", FX + 92, 328, FW - 92, 22);
-        b.label("Tối đa mỗi hội thoại / giờ", LX, 362, LW);
-        let per_chat = b.edit(&a.max_per_chat_hour.to_string(), FX, 362, 80);
-        b.label("Tối đa mỗi ngày", FX + 100, 362, 130);
-        let per_day = b.edit(&a.max_per_day.to_string(), FX + 236, 362, 80);
-        b.label("Chỉ trả lời khi có từ khóa", LX, 402, LW);
-        let triggers = b.edit(&a.trigger_keywords.join(", "), FX, 402, FW);
-        b.note("Cách nhau bởi dấu phẩy. Để trống = trả lời mọi tin.", FX, 432, FW, 22);
-        b.label("Hội thoại tắt AI", LX, 460, LW);
-        let ignore = b.edit_multi(&a.ignore_chats.join("\n"), FX, 460, FW, 54);
-        b.note("Mỗi dòng một tên. Hoặc bấm \"Tắt AI ở chat này\" trên thanh trên.", FX, 516, FW, 22);
-        b.label("Chuyển cho người thật khi có", LX, 544, LW);
-        let handoff = b.edit(&a.handoff_keywords.join(", "), FX, 544, FW);
+        // ---------- Nâng cao: Khi nào trả lời ----------
+        b.page = P_WHEN;
+        b.label("Loại tin AI trả lời", LX, 104, LW);
+        let private_ = b.check("Tin nhắn cá nhân (1-1)", a.reply_private, FX, 104, FW);
+        let group = b.check("Tin trong nhóm khi được @nhắc tên", a.reply_group_mention, FX, 132, FW);
+        b.label("Chờ trước khi trả lời (giây)", LX, 176, LW);
+        let delay = b.edit(&a.delay_secs.to_string(), FX, 176, 80);
+        b.note("Nếu bạn tự trả lời trước, AI sẽ bỏ qua.", FX + 92, 182, FW - 92, 22);
+        b.label("Tối đa mỗi hội thoại / giờ", LX, 220, LW);
+        let per_chat = b.edit(&a.max_per_chat_hour.to_string(), FX, 220, 80);
+        b.label("Tối đa mỗi ngày", FX + 100, 220, 130);
+        let per_day = b.edit(&a.max_per_day.to_string(), FX + 236, 220, 80);
+        b.label("Chỉ trả lời khi có từ khóa", LX, 264, LW);
+        let triggers = b.edit(&a.trigger_keywords.join(", "), FX, 264, FW);
+        b.note("Cách nhau bằng dấu phẩy. Để trống = trả lời mọi tin.", FX, 296, FW, 22);
+        b.label("Hội thoại tắt AI", LX, 332, LW);
+        let ignore = b.edit_multi(&a.ignore_chats.join("\n"), FX, 332, FW, 180);
+        b.note("Mỗi dòng một tên. Hoặc bấm nút \"Tắt AI\" trên thanh trên khi đang mở hội thoại.", FX, 516, FW, 40);
         b.note(
-            "⚠ Gửi tin tự động hàng loạt có thể khiến Zalo hạn chế tài khoản. Nên bắt đầu bằng \
-             chế độ \"Chỉ gợi ý\" và đặt giới hạn thấp.",
+            "⚠ Gửi tin tự động hàng loạt có thể khiến Zalo hạn chế tài khoản. Nên đặt giới hạn thấp.",
             LX,
             584,
             CW - LX * 2,
             44,
         );
 
-        // ---------- trang 2: Nội dung trả lời ----------
-        b.page = 2;
-        b.label("Vai trò riêng của tài khoản này (nối vào cuối prompt hệ thống)", LX, 100, CW - LX * 2);
-        let persona = b.edit_multi(&a.persona, LX, 128, CW - LX * 2, 90);
-        b.label("Thông tin dự án / FAQ — dùng làm RAG_CONTEXT (giá, pháp lý, tiến độ, ưu đãi…)", LX, 226, CW - LX * 2);
-        let knowledge = b.edit_multi(&a.knowledge, LX, 254, CW - LX * 2, 44);
-        b.label("Database dự án (RAG)", LX, 306, LW);
-        b.note("Tích các dự án tài khoản này đang bán", LX, 332, LW - 10, 40);
-        let project = b.checklist(FX, 306, 300, 70);
-        let mut project_ids = vec![];
-        fill_projects(project, &mut project_ids, &a.project_ids);
-        b.button("Quản lý…", FX + 310, 306, 120, ID_PROJECTS);
-        b.button("Kho ảnh…", FX + 310, 344, 120, ID_IMAGES);
-        b.label("Ảnh (Kho ảnh của dự án)", LX, 384, LW);
-        let img_on = b.check("Cho AI gửi ảnh, tối đa", a.send_images, FX, 384, 190);
-        let img_turn = b.edit(&a.images_per_turn.to_string(), FX + 194, 384, 44);
-        b.label("ảnh/lượt,", FX + 244, 384, 72);
-        let img_day = b.edit(&a.images_per_day.to_string(), FX + 318, 384, 50);
-        b.label("ảnh/ngày", FX + 372, 384, 60);
-        b.label("Cách xưng hô", LX, 424, LW);
-        let addr_idx = ADDRESS.iter().position(|x| *x == a.address_style);
-        let address = b.combo(&ADDRESS, addr_idx, &a.address_style, true, FX, 424, 260);
-        b.label("Độ dài tối đa (ký tự)", LX, 464, LW);
-        let max_chars = b.edit(&a.max_chars.to_string(), FX, 464, 80);
-        b.label("Số tin làm ngữ cảnh", FX + 100, 464, 160);
-        let context = b.edit(&a.context_messages.to_string(), FX + 266, 464, 80);
-        b.label("Tin nhắn ngoài giờ", LX, 504, LW);
-        let away = b.edit_multi(&a.away_message, FX, 504, FW, 44);
-        b.note("Để trống = AI tự soạn theo hướng dẫn ở trên.", FX, 552, FW, 22);
-        b.label("Chữ ký cuối tin", LX, 584, LW);
-        let signature = b.edit(&a.signature, FX, 584, FW);
+        // ---------- Nâng cao: Nội dung trả lời ----------
+        b.page = P_CONTENT;
+        b.label("Vai trò của AI ở tài khoản này", LX, 100, CW - LX * 2);
+        let persona = b.edit_multi(&a.persona, LX, 128, CW - LX * 2, 130);
+        b.label("Thông tin thêm / câu hỏi thường gặp (ngoài tài liệu trong Database dự án)", LX, 268, CW - LX * 2);
+        let knowledge = b.edit_multi(&a.knowledge, LX, 296, CW - LX * 2, 90);
+        b.label("Ảnh từ Kho ảnh dự án", LX, 402, LW);
+        let img_on = b.check("Cho AI gửi ảnh, tối đa", a.send_images, FX, 402, 190);
+        let img_turn = b.edit(&a.images_per_turn.to_string(), FX + 194, 402, 44);
+        b.label("ảnh/lượt,", FX + 244, 402, 72);
+        let img_day = b.edit(&a.images_per_day.to_string(), FX + 318, 402, 50);
+        b.label("ảnh/ngày", FX + 372, 402, 60);
+        b.label("Độ dài tối đa (ký tự)", LX, 442, LW);
+        let max_chars = b.edit(&a.max_chars.to_string(), FX, 442, 80);
+        b.label("Số tin AI đọc lại", FX + 100, 442, 160);
+        let context = b.edit(&a.context_messages.to_string(), FX + 266, 442, 80);
+        b.label("Tin nhắn ngoài giờ", LX, 482, LW);
+        let away = b.edit_multi(&a.away_message, FX, 482, FW, 54);
+        b.note("Để trống = AI tự soạn như bình thường.", FX, 540, FW, 22);
+        b.label("Chữ ký cuối tin", LX, 574, LW);
+        let signature = b.edit(&a.signature, FX, 574, FW);
         b.button("Sửa prompt hệ thống…", LX, 620, 200, ID_PROMPT);
-        b.note("Prompt chung cho mọi tài khoản: quy tắc, bàn giao, định dạng JSON.", LX + 212, 626, FW, 22);
+        b.note("Quy tắc chung cho mọi tài khoản. Chỉ sửa khi bạn hiểu rõ.", LX + 212, 626, FW, 22);
 
-        // ---------- trang "Giọng nhắn" ----------
+        // ---------- Nâng cao: Giọng nhắn ----------
         b.page = P_STYLE;
-        b.label("Về bạn — sự thật AI được dùng khi khách hỏi về người bán", LX, 100, CW - LX * 2);
-        let seller = b.edit_multi(&a.seller_info, LX, 128, CW - LX * 2, 110);
-        b.note(
-            "Ví dụ: Nam, 32 tuổi, làm môi giới từ 2018. Chuyên Vinhomes Grand Park và The Global City. \
-             Hỗ trợ khách vay ngân hàng, giấy tờ. Để trống thì AI trả lời chung chung, không đưa ra con số.",
-            LX,
-            242,
-            CW - LX * 2,
-            40,
-        );
-        b.label("Hội thoại mẫu — AI học nhịp nhắn và cách phản xạ (dòng \"Khách: …\" / \"Em: …\")", LX, 290, CW - LX * 2);
-        let examples = b.edit_multi(&a.examples, LX, 318, CW - LX * 2, 260);
+        b.label("Hội thoại mẫu — AI học nhịp nhắn và cách phản xạ (dòng \"Khách: …\" / \"Em: …\")", LX, 100, CW - LX * 2);
+        let examples = b.edit_multi(&a.examples, LX, 128, CW - LX * 2, 460);
         b.note(
             "Viết 3–8 tình huống đúng giọng bạn muốn. AI bắt chước cách nói, không chép nguyên văn. \
              Đừng ghi giá hay dữ kiện dự án ở đây (để ở Database dự án).",
             LX,
-            584,
+            596,
             CW - LX * 2,
             40,
         );
@@ -893,7 +1020,7 @@ pub fn open_page(owner: HWND, account_id: &str, account_name: &str, page: usize)
         b.label("Kịch bản nhắn theo lượt — mỗi dòng là chủ đề của một lượt (lượt 1 = dòng 1, lượt 2 = dòng 2…)", LX, 222, CW - LX * 2);
         let n_script = b.edit_multi(&a.nurture_script, LX, 248, CW - LX * 2, 96);
         b.note(
-            "Hết dòng thì AI tự chọn chủ đề mới. Ảnh, thông tin lấy từ dự án đã tích ở tab \"Nội dung trả lời\".",
+            "Hết dòng thì AI tự chọn chủ đề mới. Ảnh, thông tin lấy từ dự án đã tích ở trang \"Cơ bản\".",
             LX,
             348,
             CW - LX * 2,
@@ -945,19 +1072,7 @@ pub fn open_page(owner: HWND, account_id: &str, account_name: &str, page: usize)
         let bw = 110;
         b.button("Hủy", CW - LX - bw * 2 - 10, CH - 48, bw, ID_CANCEL);
         b.button("Lưu", CW - LX - bw, CH - 48, bw, ID_SAVE);
-        b.note("Thay đổi có hiệu lực ngay sau khi bấm Lưu.", LX, CH - 42, 400, 22);
-
-        // vùng bấm các tab
-        let mut tab_rects = vec![];
-        let mut tx = LX;
-        let hdc = GetDC(dlg);
-        for t in TABS {
-            let tw = text_width(hdc, t, font) as f32 / sc;
-            let wd = tw as i32 + 28;
-            tab_rects.push(rc(s(sc, tx), s(sc, 54), s(sc, tx + wd), s(sc, 88)));
-            tx += wd + 8;
-        }
-        ReleaseDC(dlg, hdc);
+        b.button("Sao chép sang tài khoản khác…", LX, CH - 48, 240, ID_COPY);
 
         let Builder { ctls, notes, .. } = b;
         DLG.with(|dd| {
@@ -971,9 +1086,12 @@ pub fn open_page(owner: HWND, account_id: &str, account_name: &str, page: usize)
                 font_b,
                 ctls,
                 notes,
-                tab_rects,
+                tab_rects: vec![], // show_page tính
+                dlg,
                 account_id: account_id.to_string(),
+                account_name: account_name.to_string(),
                 cfg,
+                opened: String::new(),
                 url,
                 model,
                 think,
@@ -1029,12 +1147,12 @@ pub fn open_page(owner: HWND, account_id: &str, account_name: &str, page: usize)
         });
         DLG.with(|d| {
             if let Some(d) = d.borrow_mut().as_mut() {
-                show_page(d, page.min(TABS.len() - 1)); // mặc định trang "Khi nào trả lời" của tài khoản
+                show_page(d, page.min(P_BASIC));
+                d.opened = snapshot(d);
             }
         });
 
-        EnableWindow(owner, 0);
-        ShowWindow(dlg, SW_SHOW);
+        crate::page::attach(dlg, owner);
 
         let mut msg: MSG = std::mem::zeroed();
         loop {
@@ -1047,11 +1165,7 @@ pub fn open_page(owner: HWND, account_id: &str, account_name: &str, page: usize)
                 break;
             }
             if msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE as usize {
-                DLG.with(|d| {
-                    if let Some(d) = d.borrow_mut().as_mut() {
-                        d.done = true;
-                    }
-                });
+                ask_close(dlg);
                 continue;
             }
             if IsDialogMessageW(dlg, &msg) == 0 {
@@ -1059,8 +1173,7 @@ pub fn open_page(owner: HWND, account_id: &str, account_name: &str, page: usize)
                 DispatchMessageW(&msg);
             }
         }
-        EnableWindow(owner, 1);
-        SetForegroundWindow(owner);
+        crate::page::detach(dlg, owner);
         DestroyWindow(dlg);
         DLG.with(|d| d.borrow_mut().take()).and_then(|d| {
             DeleteObject(d.font as _);

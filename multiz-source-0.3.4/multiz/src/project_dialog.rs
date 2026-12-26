@@ -477,7 +477,7 @@ pub fn open(owner: HWND, select: Option<String>) -> Option<String> {
         RegisterClassExW(&wc);
 
         let dpi = GetDpiForWindow(owner).max(96);
-        let sc = dpi as f32 / 96.0;
+        let sc = crate::page::fit(owner, dpi, CW, CH);
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
         let mut r = rc(0, 0, s(sc, CW), s(sc, CH));
         AdjustWindowRectExForDpi(&mut r, style, 0, WS_EX_DLGMODALFRAME, dpi);
@@ -568,7 +568,7 @@ pub fn open(owner: HWND, select: Option<String>) -> Option<String> {
             0,
         );
         cue(paste, "Dán nội dung tài liệu (văn bản, bảng copy từ Word/Excel…). Hệ thống tự chuẩn hóa, chia chunk theo mục và tạo vector.");
-        let addbtn = btn("Thêm & chia chunk", 24, 514, 200, ID_ADD);
+        let addbtn = btn("Thêm && chia chunk", 24, 514, 200, ID_ADD);
         let progress = mk("STATIC", "", SS_LEFT | SS_NOPREFIX, 234, 520, CW - 258, 22, -1);
 
         label("Hỏi thử (xem AI sẽ lấy đoạn nào)", 24, 566, 250);
@@ -613,8 +613,7 @@ pub fn open(owner: HWND, select: Option<String>) -> Option<String> {
         reload_projects(&mut d, select);
         DLG.with(|dd| *dd.borrow_mut() = Some(d));
 
-        EnableWindow(owner, 0);
-        ShowWindow(dlg, SW_SHOW);
+        crate::page::attach(dlg, owner);
         let mut m: MSG = std::mem::zeroed();
         loop {
             let done = DLG.with(|d| d.borrow().as_ref().map(|d| d.done).unwrap_or(true));
@@ -640,8 +639,7 @@ pub fn open(owner: HWND, select: Option<String>) -> Option<String> {
                 DispatchMessageW(&m);
             }
         }
-        EnableWindow(owner, 1);
-        SetForegroundWindow(owner);
+        crate::page::detach(dlg, owner);
         DestroyWindow(dlg);
         DLG.with(|d| d.borrow_mut().take()).and_then(|d| {
             DeleteObject(d.font as _);

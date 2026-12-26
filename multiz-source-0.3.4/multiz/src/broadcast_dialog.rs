@@ -815,7 +815,7 @@ pub fn open(owner: HWND, acc: &str, acc_name: &str) {
         RegisterClassExW(&wc);
 
         let dpi = GetDpiForWindow(owner).max(96);
-        let sc = dpi as f32 / 96.0;
+        let sc = crate::page::fit(owner, dpi, CW, CH);
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
         let mut r = rc(0, 0, s(sc, CW), s(sc, CH));
         AdjustWindowRectExForDpi(&mut r, style, 0, WS_EX_DLGMODALFRAME, dpi);
@@ -1050,8 +1050,7 @@ pub fn open(owner: HWND, acc: &str, acc_name: &str) {
         DLG.with(|dd| *dd.borrow_mut() = Some(d));
         SetTimer(dlg, TIMER_REFRESH, 3000, None);
 
-        EnableWindow(owner, 0);
-        ShowWindow(dlg, SW_SHOW);
+        crate::page::attach(dlg, owner);
         let mut m: MSG = std::mem::zeroed();
         loop {
             let done = DLG.with(|d| d.borrow().as_ref().map(|d| d.done).unwrap_or(true));
@@ -1084,8 +1083,7 @@ pub fn open(owner: HWND, acc: &str, acc_name: &str) {
                 let _ = broadcast::update(&acc, |j| j.message = text.trim().to_string());
             }
         }
-        EnableWindow(owner, 1);
-        SetForegroundWindow(owner);
+        crate::page::detach(dlg, owner);
         DestroyWindow(dlg);
         if let Some(d) = DLG.with(|d| d.borrow_mut().take()) {
             DeleteObject(d.font as _);

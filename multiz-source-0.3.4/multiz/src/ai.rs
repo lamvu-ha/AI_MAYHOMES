@@ -409,7 +409,78 @@ pub struct AccountAi {
     pub classify_tags: bool,
 }
 
+/// Các nhóm cài đặt được chép khi "Sao chép sang tài khoản khác".
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CopyParts {
+    pub projects: bool,
+    pub replies: bool,
+    pub hours: bool,
+    pub handoff: bool,
+    pub nurture: bool,
+    pub seller: bool,
+    pub mode: bool,
+}
+
 impl AccountAi {
+    /// Chép các nhóm cài đặt đã chọn từ `src`. Danh sách hội thoại tắt AI không bao giờ chép: đó là tên khách của riêng
+    /// từng tài khoản.
+    pub fn copy_from(&mut self, src: &AccountAi, parts: &CopyParts) {
+        let s = src.clone();
+        if parts.projects {
+            self.project_id = s.project_id;
+            self.project_ids = s.project_ids;
+        }
+        if parts.replies {
+            // tài khoản đích đang bật AI thì không được để trống vai trò
+            if !s.persona.trim().is_empty() {
+                self.persona = s.persona;
+            }
+            self.knowledge = s.knowledge;
+            self.examples = s.examples;
+            self.address_style = s.address_style;
+            self.max_chars = s.max_chars;
+            self.context_messages = s.context_messages;
+            self.away_message = s.away_message;
+            self.signature = s.signature;
+            self.send_images = s.send_images;
+            self.images_per_turn = s.images_per_turn;
+            self.images_per_day = s.images_per_day;
+        }
+        if parts.hours {
+            self.reply_private = s.reply_private;
+            self.reply_group_mention = s.reply_group_mention;
+            self.schedule = s.schedule;
+            self.hours_from = s.hours_from;
+            self.hours_to = s.hours_to;
+            self.days = s.days;
+            self.delay_secs = s.delay_secs;
+            self.max_per_chat_hour = s.max_per_chat_hour;
+            self.max_per_day = s.max_per_day;
+            self.trigger_keywords = s.trigger_keywords;
+        }
+        if parts.handoff {
+            self.handoff_keywords = s.handoff_keywords;
+        }
+        if parts.nurture {
+            self.nurture_goal = s.nurture_goal;
+            self.nurture_from = s.nurture_from;
+            self.nurture_to = s.nurture_to;
+            self.nurture_max_per_day = s.nurture_max_per_day;
+            self.nurture_gap_days = s.nurture_gap_days;
+            self.nurture_followups = s.nurture_followups;
+            self.nurture_script = s.nurture_script;
+            self.nurture_share_info = s.nurture_share_info;
+            self.nurture_images = s.nurture_images;
+            self.classify_tags = s.classify_tags;
+        }
+        if parts.seller {
+            self.seller_info = s.seller_info;
+        }
+        if parts.mode {
+            self.mode = s.mode;
+        }
+    }
+
     /// Chủ đề cho lượt chủ động thứ `nth` (1, 2, …) theo kịch bản; hết kịch bản thì None.
     pub fn nurture_topic(&self, nth: u32) -> Option<String> {
         self.nurture_script
@@ -635,6 +706,11 @@ static QUEUE: std::sync::Mutex<QueueState> = std::sync::Mutex::new(QueueState {
 });
 static QUEUE_CV: std::sync::Condvar = std::sync::Condvar::new();
 
+/// Việc AI đang làm (None = rảnh).
+pub fn busy() -> Option<String> {
+    QUEUE.lock().ok().and_then(|q| q.busy.as_ref().map(|(w, _)| w.clone()))
+}
+
 /// Giữ lượt dùng AI; nhả lượt khi biến này bị hủy.
 pub struct AiSlot(());
 
@@ -797,4 +873,53 @@ pub fn list_models(url: &str) -> Result<Vec<String>, String> {
     }
     let tags: Tags = serde_json::from_str(&body).map_err(|e| format!("Không đọc được danh sách model: {e}"))?;
     Ok(tags.models.into_iter().map(|t| t.name).collect())
+}
+
+#[cfg(test)]
+mod copy_tests {
+    use super::*;
+
+    /// Cấu hình mà MỌI trường đều khác mặc định.
+    fn changed() -> AccountAi {
+        let mut v = serde_json::to_value(AccountAi::default()).unwrap();
+        for (k, x) in v.as_object_mut().unwrap() {
+            *x = match (k.as_str(), &*x) {
+                ("mode", _) => serde_json::to_value(Mode::Auto).unwrap(),
+                ("schedule", _) => serde_json::to_value(Schedule::ALL[1]).unwrap(),
+                ("days", _) => serde_json::json!([false, false, false, false, false, false, true]),
+                ("nurture_followups", _) => serde_json::json!([9]),
+                (_, serde_json::Value::Bool(b)) => (!*b).into(),
+                (_, serde_json::Value::Number(n)) => (n.as_u64().unwrap() + 1).into(),
+                (_, serde_json::Value::Array(_)) => serde_json::json!(["khác"]),
+                _ => "khác".into(),
+            };
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    fn diff(a: &AccountAi, b: &AccountAi) -> Vec<String> {
+        let (a, b) = (serde_json::to_value(a).unwrap(), serde_json::to_value(b).unwrap());
+        a.as_object().unwrap().iter().filter(|(k, v)| b[k.as_str()] != **v).map(|(k, _)| k.clone()).collect()
+    }
+
+    /// Thêm trường mới vào AccountAi mà quên chép thì bài này báo.
+    #[test]
+    fn copies_everything_except_the_ignore_list() {
+        let all = CopyParts { projects: true, replies: true, hours: true, handoff: true, nurture: true, seller: true, mode: true };
+        let mut a = AccountAi::default();
+        a.copy_from(&changed(), &all);
+        assert_eq!(diff(&a, &changed()), vec!["ignore_chats".to_string()]);
+    }
+
+    #[test]
+    fn copies_only_what_was_ticked() {
+        let mut a = AccountAi::default();
+        a.copy_from(&changed(), &CopyParts { projects: true, ..Default::default() });
+        assert_eq!(diff(&a, &AccountAi::default()), vec!["project_id".to_string(), "project_ids".to_string()]);
+        assert_eq!(a.mode, Mode::Off, "không tích thì không được tự bật AI");
+        let mut empty = changed();
+        empty.persona = " ".into();
+        a.copy_from(&empty, &CopyParts { replies: true, ..Default::default() });
+        assert_eq!(a.persona, AccountAi::default().persona);
+    }
 }

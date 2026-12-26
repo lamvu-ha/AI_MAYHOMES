@@ -22,6 +22,7 @@ mod dialog;
 mod project_dialog;
 mod store_dialog;
 mod split_dialog;
+mod stall;
 mod embed;
 mod gfx;
 mod http;
@@ -33,10 +34,12 @@ mod memory;
 mod nurture;
 mod oa;
 mod oa_dialog;
+mod page;
 mod playbook;
 mod report;
 mod report_dialog;
 mod followup;
+mod handoff;
 mod session;
 mod tooltip;
 mod tray;
@@ -90,6 +93,8 @@ const NOTIFY_COOLDOWN: Duration = Duration::from_secs(8);
 const WM_APP_FOCUS: u32 = 0x8000 + 20;
 /// `MinhlandChat.exe --quit` gửi tới bản đang chạy: đóng êm mọi tài khoản rồi thoát, không hỏi (dùng khi cài bản mới).
 const WM_APP_QUIT: u32 = 0x8000 + 22;
+/// luồng nền đọc xong hội thoại đang mở cho nút "Tắt AI" / "Chăm khách" (xem actions::open_chat_read)
+const WM_APP_OPEN_READ: u32 = 0x8000 + 23;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Act {
@@ -166,6 +171,11 @@ struct App {
     rescale_at: Option<Instant>,
     /// các tài khoản chờ chỉnh tỉ lệ, mỗi nhịp làm một cái để app không khựng
     rescale_queue: VecDeque<String>,
+    /// khung vừa đổi kích thước: các tài khoản đang cất chờ xếp lại theo khung mới, làm dần sau khi thả chuột
+    park_queue: VecDeque<String>,
+    park_at: Instant,
+    /// đang mở trang cấu hình trong khung bên phải: bề rộng trang (xem page.rs)
+    page: Option<i32>,
     /// lần kiểm tra định kỳ gần nhất xem trang Zalo có phủ kín cửa sổ không
     last_scale_check: Instant,
     tick_n: u32,
@@ -224,8 +234,41 @@ impl App {
     fn sc(&self) -> f32 {
         self.dpi as f32 / 96.0
     }
+    /// Cột trái đang thu gọn: do bạn chọn, hoặc trang đang mở rộng quá thì tạm thu để nhường chỗ.
+    fn collapsed(&self) -> bool {
+        self.cfg.sidebar_collapsed || self.page.map(|w| w + self.s(248) > self.client_w()).unwrap_or(false)
+    }
+
+    fn client_w(&self) -> i32 {
+        unsafe {
+            let mut r: RECT = std::mem::zeroed();
+            GetClientRect(self.hwnd, &mut r);
+            r.right
+        }
+    }
+
+    /// Mở trang cấu hình trong khung bên phải (rộng `Some(w)` px) / đóng hết trang (None).
+    fn set_page(&mut self, page: Option<i32>) {
+        let was = (self.page.is_some(), self.sidebar_w());
+        self.page = page;
+        let sel = self.selected_id();
+        if was != (page.is_some(), self.sidebar_w()) {
+            self.layout();
+        }
+        self.place_one(sel.as_deref());
+        self.invalidate();
+    }
+
+    /// Tài khoản mà cửa sổ Zalo đang hiện trong khung bên phải (None khi khung đang dành cho trang cấu hình).
+    fn on_stage(&self) -> Option<String> {
+        if self.page.is_some() {
+            return None;
+        }
+        self.selected_id()
+    }
+
     fn sidebar_w(&self) -> i32 {
-        if self.cfg.sidebar_collapsed {
+        if self.collapsed() {
             self.s(72)
         } else {
             self.s(248)
@@ -243,7 +286,7 @@ impl App {
     /// Chú thích khi rê chuột (thanh thu gọn chỉ có biểu tượng)
     fn tip_for(&self, h: Hit) -> Option<(String, RECT)> {
         let r = self.hits.iter().rev().find(|(_, x)| *x == h).map(|(r, _)| *r)?;
-        let collapsed = self.cfg.sidebar_collapsed;
+        let collapsed = self.collapsed();
         let t = match h {
             Hit::Account(i) if collapsed => {
                 let a = self.cfg.accounts.get(i)?;
@@ -328,12 +371,12 @@ impl App {
                 return None;
             }
         }
-        self.selected_id()
+        self.on_stage()
     }
 
     fn app_active(&self) -> bool {
         unsafe {
-            if self.hidden_to_tray || IsWindowVisible(self.hwnd) == 0 || IsIconic(self.hwnd) != 0 {
+            if self.page.is_some() || self.hidden_to_tray || IsWindowVisible(self.hwnd) == 0 || IsIconic(self.hwnd) != 0 {
                 return false;
             }
             let fg = GetForegroundWindow();
@@ -353,7 +396,7 @@ impl App {
 
     /// cửa sổ Zalo đang chọn (chỉ khi nhúng)
     fn embedded_selected(&self) -> HWND {
-        if !self.cfg.embed {
+        if !self.cfg.embed || self.page.is_some() {
             return null_mut();
         }
         self.selected_id().and_then(|id| self.sessions.get(&id).map(|s| s.hwnd)).unwrap_or(null_mut())
@@ -361,18 +404,75 @@ impl App {
 
     // ---------------- bố cục ----------------
     fn layout(&mut self) {
+        // thu nhỏ xuống thanh tác vụ cũng gửi WM_SIZE (kích thước 0): bỏ qua. Nếu không, mỗi lần thu nhỏ / mở lại là
+        // mọi trang Zalo bị ép về ô 400×300 rồi phóng ra lại, cả chục trang cùng dàn trang nên app khựng
+        if unsafe { IsIconic(self.hwnd) } != 0 {
+            return;
+        }
+        let old = self.pane_size();
         unsafe {
             let mut cr: RECT = std::mem::zeroed();
             GetClientRect(self.hwnd, &mut cr);
             let (sw, hh) = (self.sidebar_w(), self.header_h());
+            // trang cấu hình che cả thanh tiêu đề (các nút ở đó là của hội thoại Zalo)
+            page::resize(&rc(sw, 0, cr.right.max(sw), cr.bottom));
             MoveWindow(self.pane, sw, hh, (cr.right - sw).max(0), (cr.bottom - hh).max(0), 1);
         }
-        self.place_all();
+        if self.cfg.embed {
+            // kéo giãn cửa sổ: chỉ tài khoản đang xem đổi theo ngay; bắt cả chục trang Zalo đang cất dàn lại trang
+            // ở mỗi nhịp kéo thì app khựng, nên chúng làm dần sau (park_step)
+            let sel = self.on_stage();
+            if self.pane_size() != old {
+                self.park_queue = self.sessions.keys().filter(|id| Some(*id) != sel.as_ref()).cloned().collect();
+                self.park_at = Instant::now() + Duration::from_millis(500);
+            }
+            self.place_one(sel.as_deref());
+        } else {
+            self.place_all();
+        }
         self.invalidate();
     }
 
+    fn pane_size(&self) -> (i32, i32) {
+        unsafe {
+            let mut r: RECT = std::mem::zeroed();
+            GetClientRect(self.pane, &mut r);
+            (r.right, r.bottom)
+        }
+    }
+
+    /// Xếp cửa sổ của một tài khoản: đang chọn thì hiện, không thì cất.
+    fn place_one(&mut self, id: Option<&str>) {
+        let Some(id) = id else { return };
+        let is_sel = self.on_stage().as_deref() == Some(id);
+        let (embed, pane, main) = (self.cfg.embed, self.pane, self.hwnd);
+        if let Some(s) = self.sessions.get_mut(id).filter(|s| !s.hwnd.is_null()) {
+            if is_sel {
+                place(s, embed, pane, main);
+            } else {
+                park(s, embed, pane);
+            }
+        }
+    }
+
+    /// Mỗi nhịp xếp lại vài tài khoản đang cất theo kích thước khung mới.
+    fn park_step(&mut self) {
+        if self.park_queue.is_empty() || Instant::now() < self.park_at || unsafe { IsIconic(self.hwnd) } != 0 || unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } < 0 {
+            return;
+        }
+        for _ in 0..3 {
+            let Some(id) = self.park_queue.pop_front() else { break };
+            // cửa sổ đang treo: đợi nó tỉnh, không để app chờ theo
+            if self.sessions.get(&id).map(|s| unsafe { IsHungAppWindow(s.hwnd) } != 0).unwrap_or(false) {
+                self.park_queue.push_back(id);
+                break;
+            }
+            self.place_one(Some(&id));
+        }
+    }
+
     fn place_all(&mut self) {
-        let sel = self.selected_id();
+        let sel = self.on_stage();
         let embed = self.cfg.embed;
         let (pane, main) = (self.pane, self.hwnd);
         for (id, s) in self.sessions.iter_mut() {
@@ -478,7 +578,7 @@ impl App {
     fn reattach(&mut self, id: &str) {
         let embed = self.cfg.embed;
         let (pane, main) = (self.pane, self.hwnd);
-        let is_sel = self.selected_id().as_deref() == Some(id);
+        let is_sel = self.on_stage().as_deref() == Some(id);
         if let Some(s) = self.sessions.get_mut(id) {
             if !s.hwnd.is_null() && unsafe { IsWindow(s.hwnd) } != 0 {
                 release(s);
@@ -526,7 +626,7 @@ impl App {
             self.rescale_queue.clear();
             return;
         }
-        let sel = self.selected_id();
+        let sel = self.on_stage();
         let main_ok = unsafe { IsIconic(self.hwnd) == 0 && IsWindowVisible(self.hwnd) != 0 };
         if main_ok && self.rescale_at.map(|t| Instant::now() >= t).unwrap_or(false) {
             self.rescale_at = None;
@@ -583,16 +683,18 @@ impl App {
     fn select(&mut self, idx: usize) {
         let Some(acc) = self.cfg.accounts.get(idx) else { return };
         let id = acc.id.clone();
-        if self.cfg.selected.as_deref() != Some(id.as_str()) {
-            let prev = self.embedded_selected();
-            deactivate_child(prev);
+        let prev = self.cfg.selected.clone().filter(|p| *p != id);
+        if prev.is_some() {
+            deactivate_child(self.embedded_selected());
         }
         self.cfg.selected = Some(id.clone());
         self.cfg.save();
         self.has_new.remove(&id);
         self.pending.remove(&id);
-        // tài khoản đang tắt thì chỉ chọn, người dùng tự bấm "Mở Zalo" khi cần
-        self.place_all();
+        // tài khoản đang tắt thì chỉ chọn, người dùng tự bấm "Mở Zalo" khi cần.
+        // Chỉ hai cửa sổ đổi chỗ (mới hiện, cũ cất); các tài khoản khác đã cất sẵn, không cần đụng tới
+        self.place_one(Some(&id));
+        self.place_one(prev.as_deref());
         self.update_tray_tip();
         self.invalidate();
         unsafe { PostMessageW(self.hwnd, WM_APP_FOCUS, 0, 0) };
@@ -721,7 +823,8 @@ impl App {
     fn tick(&mut self) {
         gdi_watch();
         self.scale_upkeep();
-        let sel = self.selected_id();
+        self.park_step();
+        let sel = self.on_stage();
         let embed = self.cfg.embed;
         let (pane, main) = (self.pane, self.hwnd);
         let mut switch_to: Option<String> = None;
@@ -857,7 +960,8 @@ impl App {
         let targets: Vec<watcher::Target> = self
             .sessions
             .iter()
-            .filter(|(_, s)| !s.hwnd.is_null())
+            // Zalo Web / WhatsApp Web: bot::start_page_watcher đọc qua DevTools, nhẹ hơn nhiều
+            .filter(|(id, s)| !s.hwnd.is_null() && (s.debug_port == 0 || self.is_oa(id)))
             .map(|(id, s)| watcher::Target {
                 id: id.clone(),
                 hwnd: s.hwnd as isize,
@@ -1018,6 +1122,7 @@ fn track_leave(hwnd: HWND) {
 }
 
 unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    stall::on_msg(msg);
     // thông điệp đăng ký động
     let shell = SHELL_MSG.with(|c| c.get());
     if shell != 0 && msg == shell {
@@ -1117,7 +1222,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     match a.tip_for(h) {
                         Some((t, r)) => {
                             let mut pt = POINT { x: a.sidebar_w() + a.s(6), y: (r.top + r.bottom) / 2 - a.s(12) };
-                            if h == Hit::Btn(Act::Toggle) && !a.cfg.sidebar_collapsed {
+                            if h == Hit::Btn(Act::Toggle) && !a.collapsed() {
                                 pt = POINT { x: r.right + a.s(6), y: r.top };
                             }
                             if h == Hit::Btn(Act::AiChat) || h == Hit::Btn(Act::Nurture) {
@@ -1179,7 +1284,10 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             ClientToScreen(hwnd, &mut pt);
             if msg == WM_RBUTTONUP {
                 if let Hit::Account(i) = h {
-                    account_menu(i, pt.x, pt.y);
+                    // đang mở trang cấu hình: rời trang trước (menu có mục xóa tài khoản đang cấu hình)
+                    if !page::leave_then(h) {
+                        account_menu(i, pt.x, pt.y);
+                    }
                 }
             } else {
                 if h == Hit::Btn(Act::Settings) {
@@ -1195,6 +1303,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_ACTIVATE => {
             if (wp & 0xFFFF) as u32 == WA_INACTIVE {
+                page::remember_focus();
                 if let Some(h) = with_app(|a| a.embedded_selected()) {
                     deactivate_child(h);
                 }
@@ -1214,7 +1323,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_APP_FOCUS => {
             // chỉ trao bàn phím cho Zalo khi MultiZ đang được dùng và không có hộp thoại mở
-            if GetForegroundWindow() == hwnd && IsWindowEnabled(hwnd) != 0 {
+            if GetForegroundWindow() == hwnd && IsWindowEnabled(hwnd) != 0 && !page::focus_back() {
                 if let Some(h) = with_app(|a| a.embedded_selected()) {
                     activate_child(h);
                 }
@@ -1234,10 +1343,17 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     // NIN_BALLOONUSERCLICK: bấm vào thông báo -> mở đúng tài khoản
                     with_app(|a| {
                         a.show_main();
-                        if let Some(id) = a.last_notified_id.clone() {
-                            a.select_id(&id);
-                        }
                     });
+                    let idx = with_app(|a| a.last_notified_id.as_deref().and_then(|id| a.cfg.index_of(id))).flatten();
+                    if let Some(i) = idx {
+                        if !page::leave_then(Hit::Account(i)) {
+                            with_app(|a| {
+                                if let Some(id) = a.last_notified_id.clone() {
+                                    a.select_id(&id);
+                                }
+                            });
+                        }
+                    }
                 }
                 WM_LBUTTONUP | 0x0400 | 0x0401 => {
                     with_app(|a| a.show_main());
@@ -1276,6 +1392,19 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     }
                 }
             });
+            0
+        }
+        page::WM_APP_PAGE_DONE => {
+            // trang cấu hình đã đóng: làm tiếp việc vừa bấm ở cột trái
+            if let Some(h) = page::take_pending() {
+                let mut pt: POINT = std::mem::zeroed();
+                GetCursorPos(&mut pt);
+                do_hit(h, pt);
+            }
+            0
+        }
+        WM_APP_OPEN_READ => {
+            open_chat_read();
             0
         }
         watcher::WM_WATCH_EVENT => {
@@ -1328,6 +1457,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 }
 
 unsafe extern "system" fn pane_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    stall::on_msg(msg);
     match msg {
         WM_PARENTNOTIFY => {
             // người dùng bấm chuột vào cửa sổ Zalo nhúng -> trao bàn phím cho Zalo
@@ -1420,7 +1550,9 @@ fn main() {
         let quit_only = std::env::args().any(|a| a == "--quit");
 
         // chỉ cho chạy một bản
-        let mname = w("Local\\Minhland.Chat.SingleInstance");
+        // bản debug: đặt MLC_THU để chạy thử song song với bản đang dùng (nhớ đổi cả LOCALAPPDATA sang thư mục tạm)
+        let trial = cfg!(debug_assertions) && std::env::var_os("MLC_THU").is_some();
+        let mname = w(if trial { "Local\\Minhland.Chat.Thu" } else { "Local\\Minhland.Chat.SingleInstance" });
         CreateMutexW(null(), 0, mname.as_ptr());
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let c = w(MAIN_CLASS);
@@ -1441,7 +1573,9 @@ fn main() {
         }
 
         log(&format!("=== {APP_NAME} {APP_VERSION} khởi động ==="));
-        migrate_autorun();
+        if !trial {
+            migrate_autorun();
+        }
         gdiplus_init();
         let hinst = GetModuleHandleW(null());
         let icon = LoadIconW(hinst, 1 as *const u16);
@@ -1569,6 +1703,9 @@ fn main() {
             suspended: vec![],
             rescale_at: None,
             rescale_queue: VecDeque::new(),
+            park_queue: VecDeque::new(),
+            park_at: Instant::now(),
+            page: None,
             last_scale_check: Instant::now(),
             tick_n: 0,
         };
@@ -1593,9 +1730,12 @@ fn main() {
         watcher::start(hwnd as isize);
         bot::start(hwnd as isize);
         bot::start_oa(hwnd as isize);
-        bot::start_open_watcher(hwnd as isize);
+        bot::start_page_watcher(hwnd as isize);
+        stall::start(hwnd as isize);
         wa::start_viewport_keeper();
-        update::start(hwnd as isize);
+        if !trial {
+            update::start(hwnd as isize);
+        }
         if let Some(from) = update::updated_from() {
             tray::notify(hwnd, APP_NAME, &format!("Đã tự cập nhật lên bản {APP_VERSION} (từ {from})."));
         }

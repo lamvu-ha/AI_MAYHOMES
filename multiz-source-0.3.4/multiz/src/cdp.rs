@@ -68,6 +68,11 @@ impl Cdp {
         Ok(c)
     }
 
+    /// Trang không trả lời trong `d` thì coi như lỗi (mặc định 30 giây). Sau lỗi phải kết nối lại.
+    pub fn set_read_timeout(&mut self, d: Duration) {
+        let _ = self.ws.get_mut().set_read_timeout(Some(d));
+    }
+
     pub fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         let id = self.next_id;
         self.next_id += 1;

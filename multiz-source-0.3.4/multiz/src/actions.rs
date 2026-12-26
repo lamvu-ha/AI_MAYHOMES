@@ -186,7 +186,7 @@ pub(crate) fn open_store() {
 
 /// Hộp thoại "Trợ lý AI" cho tài khoản `id`.
 pub(crate) fn open_ai_settings(id: &str) {
-    open_ai_settings_page(id, 1);
+    open_ai_settings_page(id, ai_dialog::P_BASIC);
 }
 
 /// Hộp thoại "Trợ lý AI" mở sẵn trang `page` (ví dụ trang "Chăm khách chủ động").
@@ -209,16 +209,50 @@ pub(crate) fn open_ai_settings_page(id: &str, page: usize) {
     request_focus();
 }
 
+/// Hội thoại đang mở lúc bấm nút, do luồng nền đọc: (id tài khoản, bấm "Chăm khách"?, kết quả).
+static OPEN_READ: std::sync::Mutex<Option<(String, bool, Option<bot::OpenInfo>)>> = std::sync::Mutex::new(None);
+static OPEN_READING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Bấm nút "Tắt AI" / "Chăm khách": đọc lại hội thoại đang mở NGAY LÚC BẤM (không dùng giá trị có thể đã cũ, để không
+/// tắt nhầm). Đọc ở luồng nền vì trang Zalo có thể trả lời chậm; đọc xong báo về giao diện (`open_chat_read`).
+fn read_open_chat(id: &str, for_nurture: bool) {
+    use std::sync::atomic::Ordering;
+    if OPEN_READING.swap(true, Ordering::SeqCst) {
+        return; // lần bấm trước chưa xong
+    }
+    let port = with_app(|a| a.sessions.get(id).map(|s| s.debug_port)).flatten().unwrap_or(0);
+    let (id, main) = (id.to_string(), hwnd_main() as isize);
+    std::thread::spawn(move || {
+        let info = bot::read_open_info(port);
+        if let Ok(mut r) = OPEN_READ.lock() {
+            *r = Some((id, for_nurture, info));
+        }
+        OPEN_READING.store(false, Ordering::SeqCst);
+        unsafe { PostMessageW(main as HWND, WM_APP_OPEN_READ, 0, 0) };
+    });
+}
+
+/// Luồng nền đã đọc xong hội thoại đang mở: làm tiếp việc của nút vừa bấm.
+pub(crate) fn open_chat_read() {
+    let Some((id, for_nurture, info)) = OPEN_READ.lock().ok().and_then(|mut r| r.take()) else { return };
+    if for_nurture {
+        toggle_nurture(&id, info);
+    } else if let Some(conv) = info.map(|i| i.name).or_else(|| bot::open_conversation(&id)) {
+        toggle_ai(&id, &conv);
+    }
+}
+
 /// Bật / tắt AI cho hội thoại đang mở của tài khoản `id` (lưu vào danh sách "bỏ qua" trong ai.json).
 pub(crate) fn toggle_ai_for_open_chat(id: &str) {
-    // đọc lại tên hội thoại NGAY LÚC BẤM (không dùng giá trị có thể đã cũ) để không tắt nhầm
-    let port = with_app(|a| a.sessions.get(id).map(|s| s.debug_port)).flatten().unwrap_or(0);
-    let Some(conv) = bot::read_open_now(port).or_else(|| bot::open_conversation(id)) else { return };
+    read_open_chat(id, false);
+}
+
+fn toggle_ai(id: &str, conv: &str) {
     let mut cfg = ai::AiConfig::load();
     let mut acc = cfg.account(id);
     // hội thoại AI đã bàn giao (đang tạm dừng): bấm = cho AI tiếp tục
-    if !bot::is_ai_off(&acc, &conv) && bot::paused_reason(id, &conv).is_some() {
-        bot::request_resume(id, &conv);
+    if !bot::is_ai_off(&acc, conv) && bot::paused_reason(id, conv).is_some() {
+        bot::request_resume(id, conv);
         log(&format!("Tiếp tục AI cho hội thoại \"{conv}\""));
         with_app(|a| a.invalidate());
         tray::notify(hwnd_main(), "AI tiếp tục trả lời", &format!("{conv}\nAI sẽ trả lời tin mới tiếp theo của khách."));
@@ -229,12 +263,12 @@ pub(crate) fn toggle_ai_for_open_chat(id: &str) {
     let now_off = match acc.ignore_chats.iter().position(|x| x.trim().to_lowercase() == key) {
         Some(pos) => {
             acc.ignore_chats.remove(pos);
-            bot::request_resume(id, &conv); // bật lại thì xóa luôn trạng thái tạm dừng (nếu có)
+            bot::request_resume(id, conv); // bật lại thì xóa luôn trạng thái tạm dừng (nếu có)
             false
         }
         None => {
             acc.ignore_chats.push(conv.trim().to_string());
-            nurture::disable(id, &conv); // tắt AI ở hội thoại thì dừng luôn chăm khách
+            nurture::disable(id, conv); // tắt AI ở hội thoại thì dừng luôn chăm khách
             true
         }
     };
@@ -260,8 +294,11 @@ pub(crate) fn toggle_ai_for_open_chat(id: &str) {
 
 /// Bật / tắt "Chăm khách" cho hội thoại đang mở của tài khoản `id`.
 pub(crate) fn toggle_nurture_for_open_chat(id: &str) {
-    let port = with_app(|a| a.sessions.get(id).map(|s| s.debug_port)).flatten().unwrap_or(0);
-    let Some(info) = bot::read_open_info(port) else {
+    read_open_chat(id, true);
+}
+
+fn toggle_nurture(id: &str, info: Option<bot::OpenInfo>) {
+    let Some(info) = info else {
         msgbox("Hãy mở một hội thoại trên Zalo trước.", MB_OK | MB_ICONINFORMATION);
         return;
     };
@@ -700,6 +737,10 @@ pub(crate) fn close_all_and_quit() {
 }
 
 pub(crate) fn do_hit(hit: Hit, screen_pt: POINT) {
+    // đang mở trang cấu hình trong khung bên phải: đóng trang (hỏi nếu chưa lưu) rồi mới làm việc vừa bấm
+    if !matches!(hit, Hit::None | Hit::Btn(Act::Toggle)) && page::leave_then(hit) {
+        return;
+    }
     match hit {
         Hit::Account(i) => {
             with_app(|a| a.select(i));

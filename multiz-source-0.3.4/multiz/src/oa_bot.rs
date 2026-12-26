@@ -211,7 +211,7 @@ fn handle_oa(
 
     let incoming: String = msgs.iter().rev().take_while(|m| !m.me).map(|m| m.text.to_lowercase()).collect::<Vec<_>>().join("\n");
     if let Some(k) = a.handoff_keywords.iter().find(|k| !k.trim().is_empty() && incoming.contains(&k.to_lowercase())) {
-        st.paused.insert(name_key(&c.name), (Instant::now(), format!("Khách nhắn từ khóa \"{k}\"")));
+        pause(st, &t.id, &c.name, format!("Khách nhắn từ khóa \"{k}\""));
         log(&format!("Zalo OA [{}]: \"{}\" có từ khóa chuyển người thật — tạm dừng 12 giờ", t.name, c.name));
         push_event(hwnd, format!("{} · cần người thật trả lời", t.name), format!("{}: có từ khóa \"{k}\". AI tạm dừng ở hội thoại này 12 giờ.", c.name));
         return Ok(());
@@ -289,7 +289,7 @@ fn handle_oa(
 
     if out.handoff_to_human {
         let reason = if out.handoff_reason.trim().is_empty() { "AI đề nghị chuyển cho bạn".to_string() } else { out.handoff_reason.trim().to_string() };
-        st.paused.insert(name_key(&c.name), (Instant::now(), reason.clone()));
+        pause(st, &t.id, &c.name, reason.clone());
         log(&format!("Zalo OA [{}]: \"{}\" cần người thật: {reason} — tạm dừng 12 giờ", t.name, c.name));
         push_event(
             hwnd,

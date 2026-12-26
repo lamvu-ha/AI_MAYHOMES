@@ -272,7 +272,7 @@ pub fn open(owner: HWND, project_id: &str, doc_id: Option<&str>) {
         RegisterClassExW(&wc);
 
         let dpi = GetDpiForWindow(owner).max(96);
-        let sc = dpi as f32 / 96.0;
+        let sc = crate::page::fit(owner, dpi, CW, CH);
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
         let mut r = rc(0, 0, s(sc, CW), s(sc, CH));
         AdjustWindowRectExForDpi(&mut r, style, 0, WS_EX_DLGMODALFRAME, dpi);
@@ -369,8 +369,7 @@ pub fn open(owner: HWND, project_id: &str, doc_id: Option<&str>) {
         refill(&mut v);
         VIEW.with(|vv| *vv.borrow_mut() = Some(v));
 
-        EnableWindow(owner, 0);
-        ShowWindow(wnd, SW_SHOW);
+        crate::page::attach(wnd, owner);
         SetFocus(list);
         let mut m: MSG = std::mem::zeroed();
         loop {
@@ -395,8 +394,7 @@ pub fn open(owner: HWND, project_id: &str, doc_id: Option<&str>) {
                 DispatchMessageW(&m);
             }
         }
-        EnableWindow(owner, 1);
-        SetForegroundWindow(owner);
+        crate::page::detach(wnd, owner);
         DestroyWindow(wnd);
         if let Some(v) = VIEW.with(|v| v.borrow_mut().take()) {
             DeleteObject(v.font as _);
