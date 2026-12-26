@@ -445,6 +445,9 @@ unsafe fn toggle_run(hwnd: HWND) {
     if MessageBoxW(hwnd, q.as_ptr(), cap.as_ptr(), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES {
         return;
     }
+    if !crate::power::confirm(hwnd, &acc, &acc_name) || !crate::hold::confirm(hwnd, &acc, &acc_name) {
+        return;
+    }
     // lưu cấu hình đang thấy trên màn hình rồi bật chạy
     DLG.with(|dd| {
         if let Some(d) = dd.borrow_mut().as_mut() {

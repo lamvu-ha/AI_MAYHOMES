@@ -35,11 +35,13 @@ mod nurture;
 mod oa;
 mod oa_dialog;
 mod page;
+mod power;
 mod playbook;
 mod report;
 mod report_dialog;
 mod followup;
 mod handoff;
+mod hold;
 mod session;
 mod tooltip;
 mod tray;
@@ -111,6 +113,10 @@ enum Act {
     AiChat,
     /// bật / tắt chăm khách cho hội thoại đang mở
     Nurture,
+    /// cho AI chạy lại ở tài khoản WhatsApp vừa đăng nhập lại (hold.rs)
+    Release,
+    /// trang "Bật / tắt AI" chung cho mọi tài khoản (power.rs)
+    Power,
     /// kho dữ liệu khách hàng
     Store,
     /// Database dự án (tài liệu cho AI)
@@ -296,6 +302,7 @@ impl App {
             Hit::Btn(Act::AddAcc) if collapsed => "Thêm tài khoản".into(),
             Hit::Btn(Act::Store) if collapsed => format!("Chăm khách chủ động ({} số điện thoại trong danh sách)", self.contacts_count),
             Hit::Btn(Act::Projects) if collapsed => "Database dự án (tài liệu cho AI)".into(),
+            Hit::Btn(Act::Power) if collapsed => format!("Bật / tắt AI — {}", self.ai_summary().0),
             Hit::Btn(Act::AiChat) => {
                 let id = self.selected_id()?;
                 let name = bot::open_conversation(&id)?;

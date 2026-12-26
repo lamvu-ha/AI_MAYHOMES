@@ -145,7 +145,20 @@ pub fn think_value(t: &str) -> serde_json::Value {
 /// Gọi AI soạn tin. `body` là yêu cầu kiểu Ollama /api/chat (model, messages, options, format, think);
 /// trả về (mã HTTP, thân phản hồi kiểu Ollama {"message":{"content":…}}) dù chạy ở Ollama hay OpenRouter,
 /// nên mọi chỗ gọi đọc kết quả như cũ.
+///
+/// Đang tắt hẳn AI (hoặc vừa tắt trong lúc AI viết) thì trả về lỗi `power::OFF_MSG`, bỏ câu vừa viết.
 pub fn chat_call(conn: &Connection, body: &serde_json::Value, timeout: Duration) -> Result<(u16, String), String> {
+    if crate::power::all_off() {
+        return Err(crate::power::OFF_MSG.into());
+    }
+    let r = chat_call_inner(conn, body, timeout);
+    if crate::power::all_off() {
+        return Err(crate::power::OFF_MSG.into());
+    }
+    r
+}
+
+fn chat_call_inner(conn: &Connection, body: &serde_json::Value, timeout: Duration) -> Result<(u16, String), String> {
     if conn.is_cloud() {
         let started = std::time::Instant::now();
         match openrouter_chat(conn, body, timeout) {
@@ -164,7 +177,7 @@ pub fn chat_call(conn: &Connection, body: &serde_json::Value, timeout: Duration)
         }
     }
     let url = format!("{}/api/chat", conn.ollama_url.trim_end_matches('/'));
-    crate::http::post_json(&url, &body.to_string(), timeout)
+    crate::http::post_json_ai(&url, &body.to_string(), timeout)
 }
 
 fn openrouter_key(conn: &Connection) -> String {

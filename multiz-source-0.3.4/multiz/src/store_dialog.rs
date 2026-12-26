@@ -351,6 +351,7 @@ unsafe fn do_split(hwnd: HWND) {
             }
         }
         let mut parts = Vec::new();
+        let mut held: Vec<String> = vec![];
         let (mut started, mut running, mut stopped, mut idle) = (vec![], vec![], vec![], vec![]);
         let mut rest = 0;
         for (acc, r) in &rs {
@@ -368,7 +369,11 @@ unsafe fn do_split(hwnd: HWND) {
                 idle.push(name(acc));
             } else if crate::campaign::is_running(acc) {
                 running.push(name(acc));
-            } else if plan.start {
+            } else if crate::hold::is_held(acc) {
+                // vừa đăng nhập lại: chỉ nhận số, không bật theo cả loạt
+                held.push(name(acc));
+            } else if plan.start && !crate::power::is_off(acc) {
+                crate::hold::release(acc);
                 crate::bot::reset_campaign_draft(acc);
                 crate::campaign::update_run(acc, |r| {
                     r.running = true;
@@ -400,6 +405,9 @@ unsafe fn do_split(hwnd: HWND) {
         }
         if !stopped.is_empty() {
             msg.push_str(&format!(" Đang dừng (bật khi sẵn sàng): {}.", stopped.join(", ")));
+        }
+        if !held.is_empty() {
+            msg.push_str(&format!(" Vừa đăng nhập lại nên CHƯA chạy (tự bật ở \"Chiến dịch…\" khi sẵn sàng): {}.", held.join(", ")));
         }
         if !idle.is_empty() {
             msg.push_str(&format!(" Chưa thiết lập chiến dịch: {} — chọn tài khoản rồi bấm \"Chiến dịch kết bạn & nhắn tin…\".", idle.join(", ")));
@@ -574,6 +582,9 @@ unsafe fn do_rerun(hwnd: HWND) {
     ));
     let cap = w("Chạy lại chiến dịch");
     if MessageBoxW(hwnd, q.as_ptr(), cap.as_ptr(), MB_YESNO | MB_ICONQUESTION) != IDYES {
+        return;
+    }
+    if !crate::power::confirm(hwnd, &acc, &acc_name) || !crate::hold::confirm(hwnd, &acc, &acc_name) {
         return;
     }
     crate::bot::reset_campaign_draft(&acc);

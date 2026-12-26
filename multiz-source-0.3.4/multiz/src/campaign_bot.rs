@@ -174,6 +174,11 @@ fn spawn_draft(t: &Target, conn: &Connection, cfg: &campaign::Campaign, run: &ca
     let (variant, recent) = (run.total, run.recent.clone());
     std::thread::spawn(move || {
         let r = campaign::write_varied(&conn, &cfg, &name, &note, variant, &recent);
+        if r.is_err() && crate::power::all_off() {
+            // tắt hẳn AI giữa chừng: không phải lỗi của số này, bật lại thì viết lại từ đầu
+            draft_set(&acc, None);
+            return;
+        }
         // chỉ nhận kết quả nếu vẫn đang chờ đúng người này
         if draft_get(&acc).map(|(p, x)| p == phone && x.is_none()).unwrap_or(false) {
             draft_set(&acc, Some((phone, Some(r))));

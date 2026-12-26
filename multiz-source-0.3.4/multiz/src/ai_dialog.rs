@@ -19,6 +19,8 @@ use crate::util::{log, w};
 
 #[path = "ai_copy.rs"]
 mod copy;
+#[path = "power_dialog.rs"]
+pub mod power_page;
 
 // kiểu STATIC (winuser.h); windows-sys để chúng trong feature SystemServices nên khai báo tại đây
 const SS_LEFT: u32 = 0x0000;
@@ -625,12 +627,25 @@ unsafe fn do_save(hwnd: HWND) {
         Some(Ok(new)) => {
             // chỉ ghi phần kết nối và tài khoản này lên bản mới nhất trên đĩa: trong lúc trang đang mở, tài khoản khác có
             // thể đã được đổi (sao chép cấu hình, nút "Tắt AI")
-            let id = DLG.with(|d| d.borrow().as_ref().map(|d| d.account_id.clone())).unwrap_or_default();
+            let (id, name) = DLG.with(|d| d.borrow().as_ref().map(|d| (d.account_id.clone(), d.account_name.clone()))).unwrap_or_default();
             let mut cfg = AiConfig::load();
             cfg.connection = new.connection.clone();
-            cfg.accounts.insert(id.clone(), new.account(&id));
+            let mut acc = new.account(&id);
+            if crate::power::account_off(&id) {
+                if acc.mode == Mode::Off {
+                    acc.mode = cfg.mode_of(&id); // vẫn tắt ở trang "Bật / tắt AI": giữ chế độ cũ để bật lại như trước
+                } else {
+                    crate::power::set_account(&id, true); // vừa chọn lại chế độ chạy ở đây = bật
+                    log(&format!("Bật lại AI của {name}"));
+                }
+            }
+            cfg.accounts.insert(id.clone(), acc);
             cfg.save();
             log("Đã lưu cấu hình trợ lý AI");
+            // tài khoản đang dừng vì vừa đăng nhập lại: hỏi có cho chạy lại luôn không (chọn Không thì vẫn lưu, vẫn dừng)
+            if cfg.mode_of(&id) != Mode::Off && !crate::power::account_off(&id) {
+                crate::hold::confirm(hwnd, &id, &name);
+            }
             DLG.with(|d| {
                 if let Some(d) = d.borrow_mut().as_mut() {
                     d.cfg = cfg;
@@ -862,7 +877,10 @@ pub fn open_page(owner: HWND, account_id: &str, account_name: &str, page: usize)
         let font_b = make_font(s(sc, 18), 600, "Segoe UI");
         let cfg = AiConfig::load();
         let c = cfg.connection.clone();
-        let a = cfg.account(account_id);
+        let mut a = cfg.account(account_id);
+        if crate::power::account_off(account_id) {
+            a.mode = Mode::Off; // đang tắt ở trang "Bật / tắt AI"
+        }
         let mut b = Builder { dlg, hinst, font, sc, page: 0, ctls: vec![], notes: vec![] };
 
         // ---------- Cơ bản: những mục hay phải đổi ----------

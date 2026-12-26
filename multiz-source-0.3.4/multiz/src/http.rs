@@ -20,6 +20,17 @@ fn split_url(url: &str) -> Result<(String, String), String> {
 }
 
 fn request(method: &str, url: &str, body: Option<&str>, timeout: Duration) -> Result<(u16, String), String> {
+    request_with(method, url, body, timeout, |_| Ok(()))
+}
+
+/// `on_connect` chạy ngay sau khi nối được, trước khi gửi yêu cầu; giá trị nó trả về được giữ tới khi xong lượt.
+fn request_with<G>(
+    method: &str,
+    url: &str,
+    body: Option<&str>,
+    timeout: Duration,
+    on_connect: impl FnOnce(&TcpStream) -> Result<G, String>,
+) -> Result<(u16, String), String> {
     let (hostport, path) = split_url(url)?;
     let addr = hostport
         .to_socket_addrs()
@@ -28,6 +39,7 @@ fn request(method: &str, url: &str, body: Option<&str>, timeout: Duration) -> Re
         .ok_or("Không có địa chỉ IP")?;
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
         .map_err(|e| format!("Không kết nối được {hostport}: {e}"))?;
+    let _guard = on_connect(&s)?;
     let _ = s.set_read_timeout(Some(timeout));
     let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {hostport}\r\nConnection: close\r\n");
@@ -115,4 +127,9 @@ pub fn get(url: &str, timeout: Duration) -> Result<(u16, String), String> {
 
 pub fn post_json(url: &str, body: &str, timeout: Duration) -> Result<(u16, String), String> {
     request("POST", url, Some(body), timeout)
+}
+
+/// Như `post_json`, cho lượt gọi AI: bị ngắt giữa chừng / từ chối khi tắt hẳn AI (power.rs).
+pub fn post_json_ai(url: &str, body: &str, timeout: Duration) -> Result<(u16, String), String> {
+    request_with("POST", url, Some(body), timeout, crate::power::register)
 }

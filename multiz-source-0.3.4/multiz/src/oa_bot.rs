@@ -59,7 +59,7 @@ pub fn start(notify_hwnd: isize) {
             let cfg = AiConfig::load();
             for t in &targets {
                 let a = cfg.account(&t.id);
-                if a.mode == Mode::Off {
+                if a.mode == Mode::Off || crate::power::is_off(&t.id) {
                     continue;
                 }
                 let (st, poll) = states.entry(t.id.clone()).or_default();
@@ -244,7 +244,11 @@ fn handle_oa(
     } else {
         log(&format!("Zalo OA [{}]: đang soạn trả lời cho \"{}\" ({})", t.name, c.name, conn.model));
         let started = Instant::now();
-        let o = generate(conn, a, t, c, &msgs, &profile, &Task::Reply { nurturing: false }, &offer)?;
+        let r = generate(conn, a, t, c, &msgs, &profile, &Task::Reply { nurturing: false }, &offer);
+        if crate::power::is_off(&t.id) {
+            return switched_off(t, c, st, hwnd);
+        }
+        let o = r?;
         log(&format!(
             "Zalo OA [{}]: soạn xong sau {} giây — {} tin{}, ý định: {}{}",
             t.name,
@@ -306,7 +310,7 @@ fn handle_oa(
     }
     // trong lúc AI soạn: bạn có thể đã tắt AI, hoặc đã trả lời / khách nhắn thêm
     let fresh = AiConfig::load().account(&t.id);
-    if fresh.mode == Mode::Off || is_ai_off(&fresh, &c.name) {
+    if fresh.mode == Mode::Off || crate::power::is_off(&t.id) || is_ai_off(&fresh, &c.name) {
         log(&format!("Zalo OA [{}]: \"{}\" vừa được tắt AI, bỏ câu trả lời", t.name, c.name));
         return Ok(());
     }

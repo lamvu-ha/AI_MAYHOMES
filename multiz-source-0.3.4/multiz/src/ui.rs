@@ -106,6 +106,8 @@ impl App {
         }
         let (t, c) = match self.sessions.get(id) {
             Some(s) => match (&s.state, s.hwnd.is_null()) {
+                (State::Running, false) if hold::is_held(id) => ("AI đang dừng", C_AMBER),
+                (State::Running, false) if self.ai.mode_of(id) != ai::Mode::Off && !power::is_off(id) => ("Đang chạy · AI bật", C_GREEN),
                 (State::Running, false) => ("Đang chạy", C_GREEN),
                 _ => ("Đang mở…", C_AMBER),
             },
@@ -116,6 +118,25 @@ impl App {
         let muted = self.account(id).map(|a| a.muted).unwrap_or(false);
         let t = if muted && self.sessions.contains_key(id) { format!("{t} · Tắt báo") } else { t.to_string() };
         (t, c, C_TEXT2)
+    }
+
+    /// (tình trạng AI chung, màu chấm) cho nút "Bật / tắt AI".
+    pub(crate) fn ai_summary(&self) -> (String, u32) {
+        match power::work() {
+            power::Work::Starting => return ("đang bật…".into(), C_AMBER),
+            power::Work::Stopping => return ("đang tắt…".into(), C_AMBER),
+            power::Work::Idle => {}
+        }
+        if power::all_off() {
+            return ("đã tắt hẳn".into(), C_RED);
+        }
+        let on = self
+            .cfg
+            .accounts
+            .iter()
+            .filter(|a| self.ai.mode_of(&a.id) != ai::Mode::Off && !power::account_off(&a.id) && !hold::is_held(&a.id))
+            .count();
+        (format!("bật {on}/{}", self.cfg.accounts.len()), if on > 0 { C_GREEN } else { C_MUTED })
     }
 
     pub(crate) fn paint_main(&mut self, hdc: HDC) {
@@ -163,7 +184,7 @@ impl App {
         let n = self.cfg.accounts.len();
         let item_h = self.s(56);
         let list_top = self.s(90);
-        let list_bottom = cr.bottom - self.s(166);
+        let list_bottom = cr.bottom - self.s(214);
         self.list_rect = rc(0, list_top, sw, list_bottom);
         let cap = (((list_bottom - list_top) / item_h).max(1)) as usize;
         if self.scroll + cap > n {
@@ -248,6 +269,15 @@ impl App {
         cv.stroke_round(bx, py, d, d, d / 2, C_BORDER, 1.0);
         cv.text(rc(bx, py, bx + d, py + d), "◆", self.fonts.btn, 0x1F2937, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
         self.hits.push((rc(bx, py, bx + d, py + d), Hit::Btn(Act::Projects)));
+        let ay = py - d - self.s(8);
+        let ahov = self.hover == Hit::Btn(Act::Power);
+        cv.fill_circle(bx, ay, d, if ahov { C_HOVER } else { 0xFFFFFF });
+        cv.stroke_round(bx, ay, d, d, d / 2, C_BORDER, 1.0);
+        cv.text(rc(bx, ay, bx + d, ay + d), "AI", self.fonts.btn, 0x1F2937, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+        let dot = self.s(12);
+        cv.fill_circle(bx + d - dot + self.s(2), ay + d - dot + self.s(2), dot, 0xFFFFFF);
+        cv.fill_circle(bx + d - dot + self.s(4), ay + d - dot + self.s(4), dot - self.s(4), self.ai_summary().1);
+        self.hits.push((rc(bx, ay, bx + d, ay + d), Hit::Btn(Act::Power)));
         let hov = self.hover == Hit::Btn(Act::AddAcc);
         cv.fill_circle(bx, by, d, if hov { C_HOVER } else { 0xFFFFFF });
         cv.stroke_round(bx, by, d, d, d / 2, C_BORDER, 1.0);
@@ -318,7 +348,8 @@ impl App {
         let add_y = b - self.s(98);
         let store_y = add_y - self.s(8) - add_h;
         let proj_y = store_y - self.s(8) - add_h;
-        let list_bottom = proj_y - self.s(10);
+        let ai_y = proj_y - self.s(8) - add_h;
+        let list_bottom = ai_y - self.s(10);
 
         // ---- danh sách tài khoản (có cuộn) ----
         let item_h = self.s(56);
@@ -430,6 +461,18 @@ impl App {
         let bx = self.s(14);
         let bw = sw - self.s(28);
         {
+            let hov = self.hover == Hit::Btn(Act::Power);
+            let (state, dot) = self.ai_summary();
+            cv.fill_round(bx, ai_y, bw, add_h, self.s(10), if hov { C_HOVER } else { 0xFFFFFF });
+            cv.stroke_round(bx, ai_y, bw, add_h, self.s(10), C_BORDER, 1.0);
+            let label = format!("Bật / tắt AI  ·  {state}");
+            let (tw, d, gap) = (text_width(hdc, &label, self.fonts.btn), self.s(10), self.s(8));
+            let x = bx + (bw - tw - d - gap) / 2;
+            cv.fill_circle(x, ai_y + (add_h - d) / 2, d, dot);
+            cv.text(rc(x + d + gap, ai_y, bx + bw, ai_y + add_h), &label, self.fonts.btn, 0x1F2937, DT_SINGLELINE | DT_VCENTER);
+            self.hits.push((rc(bx, ai_y, bx + bw, ai_y + add_h), Hit::Btn(Act::Power)));
+        }
+        {
             let hov = self.hover == Hit::Btn(Act::Projects);
             cv.fill_round(bx, proj_y, bw, add_h, self.s(10), if hov { C_HOVER } else { 0xFFFFFF });
             cv.stroke_round(bx, proj_y, bw, add_h, self.s(10), C_BORDER, 1.0);
@@ -529,24 +572,57 @@ impl App {
                 C_TEXT,
                 DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
             );
-            let pill = "Dữ liệu riêng";
+            let held = hold::is_held(&a.id);
+            let all_off = power::all_off();
+            let off = !held && power::is_off(&a.id);
+            let pill = if held {
+                "AI đang dừng: vừa đăng nhập lại"
+            } else if off && all_off {
+                "AI đã tắt hẳn"
+            } else if off {
+                "AI đang tắt"
+            } else {
+                "Dữ liệu riêng"
+            };
+            let (pill_bg, pill_fg) = if held {
+                (0xFEF3C7, 0x92400E)
+            } else if off {
+                (0xF1F2F4, 0x4B5563)
+            } else {
+                (0xE7F6EE, 0x0F6E56)
+            };
             let pw = text_width(hdc, pill, self.fonts.small) + self.s(18);
             let px = tx + name_w + self.s(10);
             let ph = self.s(22);
             if px + pw < x - self.s(8) {
-                cv.fill_round(px, (hh - ph) / 2, pw, ph, ph / 2, 0xE7F6EE);
+                cv.fill_round(px, (hh - ph) / 2, pw, ph, ph / 2, pill_bg);
                 cv.text(
                     rc(px, (hh - ph) / 2, px + pw, (hh + ph) / 2),
                     pill,
                     self.fonts.small,
-                    0x0F6E56,
+                    pill_fg,
                     DT_SINGLELINE | DT_VCENTER | DT_CENTER,
                 );
                 // trạng thái AI của tài khoản
                 let mode = self.ai.mode_of(&a.id);
                 let mut cx = px + pw + self.s(8); // vị trí tiếp theo trên thanh
                 let mut room = true;
-                if mode != ai::Mode::Off {
+                if off {
+                    let label = "Bật / tắt AI";
+                    let bw = text_width(hdc, label, self.fonts.btn) + self.s(32);
+                    if cx + bw < x - self.s(8) {
+                        self.button(cv, cx, by, label, Act::Power, false, false);
+                    }
+                    room = false;
+                } else if held {
+                    // chỉ hiện một nút: mọi nút AI khác chưa có tác dụng khi đang dừng
+                    let label = "Cho AI chạy lại";
+                    let bw = text_width(hdc, label, self.fonts.btn) + self.s(32);
+                    if cx + bw < x - self.s(8) {
+                        self.button(cv, cx, by, label, Act::Release, true, false);
+                    }
+                    room = false;
+                } else if mode != ai::Mode::Off {
                     let t = format!("AI: {}", mode.short());
                     let (bg, fg) = if mode == ai::Mode::Auto { (0xDCFCE7, 0x166534) } else { (0xFEF3C7, 0x92400E) };
                     let aw = text_width(hdc, &t, self.fonts.small) + self.s(18);

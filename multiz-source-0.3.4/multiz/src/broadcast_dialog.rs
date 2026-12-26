@@ -434,6 +434,9 @@ unsafe fn do_start(hwnd: HWND) {
     let same_msg = old.message.trim() == job.message.trim();
     if pending > 0 && same_msg && checked.is_empty() {
         // tiếp tục đợt cũ, cập nhật cấu hình
+        if !crate::power::confirm(hwnd, &acc, &acc_name) || !crate::hold::confirm(hwnd, &acc, &acc_name) {
+            return;
+        }
         let _ = broadcast::update(&acc, |j| {
             j.keep = job.keep.clone();
             j.images = job.images.clone();
@@ -501,7 +504,10 @@ unsafe fn do_start(hwnd: HWND) {
             msgbox(hwnd, why, MB_OK | MB_ICONINFORMATION);
             return;
         }
-        if msgbox(hwnd, &q, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES {
+        if msgbox(hwnd, &q, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES
+            || !crate::power::confirm(hwnd, &acc, &acc_name)
+            || !crate::hold::confirm(hwnd, &acc, &acc_name)
+        {
             return;
         }
         job.running = true;

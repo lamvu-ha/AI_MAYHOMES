@@ -37,8 +37,13 @@ fn call(f: &str, arg: &impl serde::Serialize) -> String {
 /// Trạng thái trang: đã đăng nhập (thấy danh sách hội thoại) hay đang ở màn hình mã QR.
 const STATE_JS: &str = wa_js!(r#"
   // màn hình mã QR / đăng nhập bằng số; không có mã và chưa có danh sách chat = trang đang tải
-  const qr = !pane && !!document.querySelector('canvas[aria-label], [data-ref] canvas, [data-testid="qrcode"]');
-  return JSON.stringify({ logged: !!pane, qr, text: qr ? clean(document.body.innerText).slice(0, 200) : '' });"#);
+  // (mã QR hết hạn thì không còn canvas: nhận theo chữ hướng dẫn đăng nhập)
+  const qr = !pane && (!!document.querySelector('canvas[aria-label], [data-ref] canvas, [data-testid="qrcode"]')
+    || /scan to log in|link with phone number|log in with phone number|quét để đăng nhập|liên kết bằng số điện thoại|log into whatsapp web|steps to log in|đăng nhập bằng số điện thoại|đăng nhập vào whatsapp web|các bước đăng nhập/i.test(document.body.innerText));
+  // mã phiên đăng nhập: đổi mỗi lần liên kết lại thiết bị
+  let wid = '', reg = '';
+  try { wid = localStorage.getItem('last-wid-md') || ''; reg = localStorage.getItem('CanonicalRegistrationTraceId') || ''; } catch (e) {}
+  return JSON.stringify({ logged: !!pane, qr, wid, reg, text: qr ? clean(document.body.innerText).slice(0, 200) : '' });"#);
 
 /// Danh sách hội thoại + hội thoại đang mở + ô nhập có chữ không (cùng định dạng SCAN_JS của Zalo).
 pub const SCAN_JS: &str = wa_js!(
@@ -1048,25 +1053,48 @@ fn note(t: &Target, state: &str, msg: &str) {
     }
 }
 
+/// Trạng thái đăng nhập của trang WhatsApp.
+pub enum Login {
+    /// trang đang tải, chưa biết
+    Loading,
+    /// màn hình mã QR
+    Out,
+    /// đã đăng nhập; kèm dấu của phiên (SHA-256, rỗng nếu không đọc được)
+    In(String),
+}
+
+/// Lần đọc gần nhất tài khoản đang ở màn hình mã QR?
+pub fn at_login(acc: &str) -> bool {
+    LAST.lock().ok().and_then(|g| g.as_ref().and_then(|m| m.get(acc).map(|s| s == "qr"))).unwrap_or(false)
+}
+
 /// Trang WhatsApp đã đăng nhập và sẵn sàng cho trợ lý AI chưa (ghi nhật ký khi đổi trạng thái).
-pub fn ready(cdp: &mut Cdp, t: &Target) -> Result<bool, String> {
+pub fn login(cdp: &mut Cdp, t: &Target) -> Result<Login, String> {
     let v = cdp.eval_json(STATE_JS)?;
     if v["logged"] != json!(true) {
         if v["qr"] != json!(true) {
-            return Ok(false); // trang đang tải, chưa biết
+            return Ok(Login::Loading);
         }
         let was_ok = LAST.lock().unwrap().as_ref().and_then(|m| m.get(&t.id)).map_or(false, |s| s == "ok");
         if was_ok {
             let text = v["text"].as_str().unwrap_or("");
             note(t, "qr", &format!("BỊ ĐĂNG XUẤT khi đang chạy — quét lại mã QR. Trang ghi: {text}"));
-            crate::campaign::update_run(&t.id, |r| r.last = "WhatsApp bị đăng xuất — quét lại mã QR, chiến dịch sẽ tự chạy tiếp".into());
         } else {
             note(t, "qr", "chưa đăng nhập — quét mã QR bằng WhatsApp trên điện thoại (Thiết bị đã liên kết)");
         }
-        return Ok(false);
+        return Ok(Login::Out);
     }
-    note(t, "ok", "đã đăng nhập, trợ lý AI sẵn sàng");
-    Ok(true)
+    note(t, "ok", "đã đăng nhập");
+    let (wid, reg) = (v["wid"].as_str().unwrap_or(""), v["reg"].as_str().unwrap_or(""));
+    Ok(Login::In(session_mark(wid, reg)))
+}
+
+/// Dấu của phiên đăng nhập (không lưu số điện thoại ra đĩa). Thiếu một trong hai mã thì không kết luận gì.
+fn session_mark(wid: &str, reg: &str) -> String {
+    if wid.is_empty() || reg.is_empty() {
+        return String::new();
+    }
+    crate::https::sha256(format!("{wid}|{reg}").as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Tài khoản WhatsApp đang mở (id, cổng DevTools) và tài khoản người dùng đang nhìn thấy trên màn hình.

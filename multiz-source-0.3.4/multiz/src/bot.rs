@@ -692,7 +692,7 @@ pub fn take_events() -> Vec<Event> {
     shared().lock().map(|mut s| std::mem::take(&mut s.events)).unwrap_or_default()
 }
 
-fn push_event(hwnd: isize, title: String, body: String) {
+pub(crate) fn push_event(hwnd: isize, title: String, body: String) {
     if let Ok(mut s) = shared().lock() {
         s.events.push(Event { title, body });
     }
@@ -1068,7 +1068,8 @@ pub fn start(notify_hwnd: isize) {
                     && !broadcast::is_running(&t.id)
                     && !crate::campaign::is_running(&t.id)
                     && !classify::has_entries(&t.id)
-                    && !crate::report::watches(&t.id))
+                    && !crate::report::watches(&t.id)
+                    && !crate::hold::is_held(&t.id))
                     || t.port == 0
                 {
                     st.cdp = None;
@@ -1103,17 +1104,37 @@ fn step(t: &Target, a: &AccountAi, conn: &Connection, st: &mut AccState, hwnd: i
     if cdp.wa {
         // khung nhìn ảo lớn khi tài khoản đang ẩn do luồng riêng wa::start_viewport_keeper giữ (đổi ngay khi bạn chọn
         // tài khoản, không phải chờ luồng này xử lý xong các tài khoản khác)
-        if !crate::wa::ready(&mut cdp, t)? {
+        let relogin = match crate::wa::login(&mut cdp, t)? {
+            crate::wa::Login::Loading => {
+                st.cdp = Some(cdp);
+                return Ok(());
+            }
+            crate::wa::Login::Out => {
+                hold_sending(t, a, hwnd);
+                st.cdp = Some(cdp);
+                return Ok(()); // màn hình mã QR
+            }
+            crate::wa::Login::In(mark) => crate::hold::see_session(&t.id, &mark),
+        };
+        if relogin {
+            hold_sending(t, a, hwnd);
+        }
+        if crate::hold::is_held(&t.id) {
+            // vừa đăng nhập lại: không trả lời, không gửi gì tới khi bạn bấm "Cho AI chạy lại". Bỏ tin đang chờ gửi dở
+            st.pending.clear();
+            st.first_seen.clear();
+            st.open_baseline = None;
             st.cdp = Some(cdp);
-            return Ok(()); // WhatsApp chưa đăng nhập (màn hình mã QR)
+            return Ok(());
         }
     }
-    if !cdp.wa && may_reset_list(t) {
+    let off = crate::power::is_off(&t.id);
+    if !cdp.wa && !off && may_reset_list(t) {
         // trước khi quét: danh sách Zalo là danh sách ảo, đang cuộn xuống thì không thấy hội thoại mới ở đầu
         list_to_top(&mut cdp);
     }
     let r = step_inner(&mut cdp, t, a, conn, st, hwnd);
-    if !cdp.wa && may_reset_list(t) {
+    if !cdp.wa && !off && may_reset_list(t) {
         // sau lượt: AI vừa mở khách cũ (Zalo cuộn danh sách tới đó) -> đưa về đầu để bạn vào là thấy tin mới nhất
         list_to_top(&mut cdp);
     }
@@ -1121,6 +1142,42 @@ fn step(t: &Target, a: &AccountAi, conn: &Connection, st: &mut AccState, hwnd: i
         st.cdp = Some(cdp);
     }
     r
+}
+
+/// WhatsApp phải đăng nhập lại: dừng mọi việc gửi của tài khoản (chiến dịch, gửi tin chủ động, chăm khách, tự trả lời).
+/// Tài khoản không có việc gì đang chạy (ví dụ mới thêm) thì không cần dừng.
+fn hold_sending(t: &Target, a: &AccountAi, hwnd: isize) {
+    let (camp, bc) = (crate::campaign::is_running(&t.id), broadcast::is_running(&t.id));
+    if a.mode == Mode::Off && !camp && !bc && nurture::active_count(&t.id) == 0 {
+        return;
+    }
+    if camp {
+        crate::campaign::update_run(&t.id, |r| {
+            r.running = false;
+            r.last = "Đã dừng vì WhatsApp phải đăng nhập lại. Các số chưa nhắn vẫn còn; bấm \"Bắt đầu chạy\" khi sẵn sàng.".into();
+        });
+        reset_campaign_draft(&t.id);
+    }
+    if bc {
+        let _ = broadcast::update(&t.id, |j| j.running = false);
+    }
+    if crate::hold::set(&t.id) {
+        log(&format!("WhatsApp [{}]: phải đăng nhập lại — AI dừng mọi việc gửi tới khi bạn cho chạy lại", t.name));
+        push_event(
+            hwnd,
+            format!("{} · AI đã dừng", t.name),
+            "WhatsApp phải đăng nhập lại. AI và chiến dịch không tự chạy tiếp; khi sẵn sàng, bấm \"Cho AI chạy lại\" trên thanh trên.".into(),
+        );
+    }
+}
+
+/// AI vừa bị tắt trong lúc đang soạn cho khách `c`: bỏ câu trả lời. Hội thoại đã được mở nên không còn "chưa đọc", bật AI
+/// lại cũng không tự thấy tin này nữa -> báo để bạn trả lời.
+fn switched_off(t: &Target, c: &Conv, st: &mut AccState, hwnd: isize) -> Result<(), String> {
+    st.handled.remove(&c.id);
+    log(&format!("Trợ lý AI [{}]: AI vừa tắt trong lúc soạn cho \"{}\" — chưa gửi gì", t.name, c.name));
+    push_event(hwnd, format!("{} · khách chưa được trả lời", t.name), format!("{}: AI vừa tắt khi đang soạn. Bạn trả lời giúp khách này nhé.", c.name));
+    Ok(())
 }
 
 /// Được đưa danh sách hội thoại về đầu không: bạn không đang xem tài khoản này, hoặc đã rời máy 5 phút
@@ -1212,7 +1269,8 @@ fn step_inner(cdp: &mut Cdp, t: &Target, a: &AccountAi, conn: &Connection, st: &
         return Ok(());
     }
     // phân loại khách đã nhắn chủ động (không mở hội thoại, chạy cả khi AI trả lời đang tắt)
-    if !cdp.wa && classify::has_entries(&t.id) {
+    let off = crate::power::is_off(&t.id);
+    if !cdp.wa && !off && classify::has_entries(&t.id) {
         if let Err(e) = classify_step(cdp, t, a, conn, st, hwnd) {
             if e != st.cls_err {
                 log(&format!("Phân loại khách [{}]: {e}", t.name));
@@ -1223,6 +1281,17 @@ fn step_inner(cdp: &mut Cdp, t: &Target, a: &AccountAi, conn: &Connection, st: &
     // báo khách chiến dịch phản hồi: tài khoản chiến dịch chỉ được ĐỌC; tài khoản báo tin gửi tin tổng hợp
     report_observe(t, &scan);
     if !cdp.wa && report_step(cdp, t, st, &scan, hwnd)? {
+        return Ok(());
+    }
+    if off {
+        // tài khoản đang tắt AI: chỉ theo dõi để báo khách phản hồi (ở trên), không soạn / gửi gì. Tin gửi dở thì bỏ
+        if !st.pending.is_empty() {
+            log(&format!("Trợ lý AI [{}]: AI vừa tắt, bỏ {} tin đang chờ gửi nốt", t.name, st.pending.len()));
+            st.pending.clear();
+        }
+        st.first_seen.clear();
+        st.open_seen.clear();
+        st.open_baseline = None;
         return Ok(());
     }
     if !cdp.wa && followup_step(cdp, t, a, conn, st, &scan, hwnd)? {
@@ -1466,6 +1535,9 @@ fn followup_step(cdp: &mut Cdp, t: &Target, a: &AccountAi, conn: &Connection, st
     }
     log(&format!("Nhắn sau kết bạn [{}]: đang viết tin cho \"{name}\"", t.name));
     let out = generate(conn, &a2, t, &conv, &msgs, &profile, &Task::Accepted { blocked_pitch: blocked }, &[])?;
+    if crate::power::is_off(&t.id) {
+        return Ok(true); // vừa tắt AI trong lúc soạn: để lại, bật lên nhắn sau
+    }
     let who = callee(&conv, &profile);
     let given = reply_given(&conv, &profile);
     let replies: Vec<String> = thank_for_friend(drop_blocked_talk(polish(
@@ -1653,6 +1725,9 @@ fn classify_step(cdp: &mut Cdp, t: &Target, a: &AccountAi, conn: &Connection, st
     if let Some(p) = fresh {
         let e = book.get(&p.id).cloned().unwrap_or_default();
         let (class, why) = classify::judge(conn, &e.last_out_text, &p.text);
+        if crate::power::is_off(&t.id) {
+            return Ok(()); // AI vừa bị tắt giữa chừng: xếp loại lại khi bật
+        }
         if let Some(nc) = classify::set_class(&t.id, &p.id, &e.name, class, &why, p.time) {
             announce_class(t, hwnd, &e.name, nc, &why);
         }
@@ -1809,6 +1884,9 @@ fn broadcast_step(
     log(&format!("Gửi tin chủ động [{}]: đang soạn cho \"{}\"", t.name, r.name));
     let (msgs, note) = broadcast::compose(conn, &job, &r.name, who, &me, variant);
     let msgs: Vec<String> = msgs.iter().map(|m| fix_address(m, who)).filter(|m| !m.trim().is_empty()).collect();
+    if crate::power::is_off(&t.id) {
+        return Ok(true); // vừa tắt AI trong lúc soạn: người này vẫn chờ, bật lên gửi sau
+    }
 
     // trong lúc AI viết, bạn có thể đã tạm dừng / sửa đợt gửi hoặc mở hội thoại khác
     let fresh = broadcast::load(&t.id);
@@ -1990,6 +2068,9 @@ fn nurture_step(
     let offer = nurture_offer(a, &profile, st, topic.as_deref(), &msgs);
     let task = Task::Nurture { nth: n.touches + 1, unanswered: n.unanswered, since, last: last_try, topic };
     let out = generate(conn, a, t, &conv, &msgs, &profile, &task, &offer)?;
+    if crate::power::is_off(&t.id) {
+        return Ok(()); // vừa tắt AI trong lúc soạn: để lượt sau khi bật lại
+    }
     if out.parsed {
         memory::merge(&mut profile, &out.name, &out.needs, &out.budget, &out.timeline, &out.key_notes, &out.lead_intent);
         memory::save(&t.id, &conv.id, &profile);
@@ -2879,6 +2960,9 @@ fn handle(
                 let ours: String = ours.into_iter().rev().collect::<Vec<_>>().join("\n");
                 let ours = if ours.trim().is_empty() { e.last_out_text.clone() } else { ours };
                 let (class, why) = classify::judge(conn, &ours, &reply.join("\n"));
+                if crate::power::is_off(&t.id) {
+                    return switched_off(t, c, st, hwnd);
+                }
                 if let Some(nc) = classify::set_class(&t.id, &c.id, &c.name, class, &why, in_ms.max(1)) {
                     announce_class(t, hwnd, &c.name, nc, &why);
                 }
@@ -2922,7 +3006,11 @@ fn handle(
     } else if sched_ok {
         log(&format!("Trợ lý AI [{}]: đang soạn trả lời cho \"{}\" ({})", t.name, c.name, conn.model));
         let started = Instant::now();
-        let o = generate(conn, a, t, c, &msgs, &profile, &Task::Reply { nurturing: nurt }, &offer)?;
+        let r = generate(conn, a, t, c, &msgs, &profile, &Task::Reply { nurturing: nurt }, &offer);
+        if crate::power::is_off(&t.id) {
+            return switched_off(t, c, st, hwnd);
+        }
+        let o = r?;
         log(&format!(
             "Trợ lý AI [{}]: soạn xong sau {} giây — {} tin{}, ý định: {}{}{}",
             t.name,
@@ -3052,7 +3140,7 @@ fn handle(
     // trong lúc AI soạn, bạn có thể đã tắt AI cho hội thoại này (hoặc tắt hẳn): đọc lại cấu hình
     let fresh = AiConfig::load().account(&t.id);
     let still_on = if nurt { nurture::is_active(&t.id, &c.name) } else { fresh.mode != Mode::Off };
-    if !still_on || is_ai_off(&fresh, &c.name) {
+    if !still_on || crate::power::is_off(&t.id) || is_ai_off(&fresh, &c.name) {
         log(&format!("Trợ lý AI [{}]: \"{}\" vừa được tắt AI, bỏ câu trả lời", t.name, c.name));
         return Ok(());
     }

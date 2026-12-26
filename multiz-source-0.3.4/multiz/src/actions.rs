@@ -310,6 +310,17 @@ fn toggle_nurture(id: &str, info: Option<bot::OpenInfo>) {
         request_focus();
         return;
     }
+    let name = with_app(|a| a.account(id).map(|x| x.name.clone())).flatten().unwrap_or_default();
+    if !power::confirm(hwnd_main(), id, &name) {
+        return;
+    }
+    if hold::is_held(id) {
+        msgbox(
+            "AI của tài khoản này đang dừng vì WhatsApp vừa phải đăng nhập lại.\n\nBấm \"Cho AI chạy lại\" trên thanh trên trước, rồi bật chăm khách.",
+            MB_OK | MB_ICONINFORMATION,
+        );
+        return;
+    }
     if info.group {
         msgbox("Chăm khách chỉ dùng cho hội thoại cá nhân (1-1), không dùng cho nhóm.", MB_OK | MB_ICONINFORMATION);
         return;
@@ -759,6 +770,15 @@ pub(crate) fn do_hit(hit: Hit, screen_pt: POINT) {
                     project_dialog::open(main, None);
                     request_focus();
                 }
+                Act::Power => {
+                    ai_dialog::power_page::open(hwnd_main());
+                    with_app(|a| {
+                        a.ai = ai::AiConfig::load();
+                        a.ai_mtime = ai::AiConfig::modified();
+                        a.invalidate();
+                    });
+                    request_focus();
+                }
                 Act::Ai => {
                     if let Some(id) = id.clone() {
                         open_ai_settings(&id);
@@ -772,6 +792,14 @@ pub(crate) fn do_hit(hit: Hit, screen_pt: POINT) {
                 Act::Nurture => {
                     if let Some(id) = id.clone() {
                         toggle_nurture_for_open_chat(&id);
+                    }
+                }
+                Act::Release => {
+                    if let Some(id) = id.clone() {
+                        let name = with_app(|a| a.account(&id).map(|x| x.name.clone())).flatten().unwrap_or_default();
+                        hold::confirm(hwnd_main(), &id, &name);
+                        with_app(|a| a.invalidate());
+                        request_focus();
                     }
                 }
                 Act::Settings => settings_menu(screen_pt.x, screen_pt.y),

@@ -86,6 +86,9 @@ unsafe fn do_copy(hwnd: HWND) {
         let mut a = cfg.account(id);
         a.copy_from(&src, &parts);
         cfg.accounts.insert(id.clone(), a);
+        if parts.mode && src.mode != Mode::Off {
+            crate::power::set_account(id, true);
+        }
     }
     cfg.save();
     log(&format!("Sao chép cấu hình AI từ {name} sang {} tài khoản: {}", to.len(), picked.join(", ")));
@@ -197,7 +200,8 @@ pub(super) fn open(owner: HWND, src_id: &str, src_name: &str, src: AccountAi) {
             .into_iter()
             .filter(|x| x.id != src_id)
             .map(|x| {
-                let label = format!("{}   ·   {}", x.name, cfg.account(&x.id).mode.short());
+                let mode = if crate::power::account_off(&x.id) { Mode::Off } else { cfg.account(&x.id).mode };
+                let label = format!("{}   ·   {}", x.name, mode.short());
                 (x.id, label)
             })
             .collect();
