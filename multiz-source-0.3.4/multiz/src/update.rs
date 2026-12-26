@@ -2,10 +2,14 @@
 //!
 //! Máy làm app: `phat-hanh.ps1` tăng phiên bản, build, ký rồi đưa `MinhlandChat.exe` + `latest.json` lên một bản
 //! phát hành trên GitHub (kho `REPO`, chỉ chứa file exe, không có mã nguồn).
-//! Máy dùng app: 2 phút sau khi mở rồi cứ 6 giờ một lần, đọc `latest.json` của bản phát hành mới nhất. Có bản mới hơn
-//! thì tải về, kiểm tra chữ ký (ECDSA P-256; khóa bí mật chỉ nằm ở máy làm app, nên không ai tráo được file giả) và
-//! mã SHA-256, rồi TỰ cập nhật (không hỏi) khi máy rảnh: không ai thao tác chuột / bàn phím AUTO_IDLE_SECS giây, không
-//! có lượt nhắn tin / AI soạn tin / tin chờ gửi nốt nào đang dở. Lúc đó dừng các vòng nhắn tin ở giữa hai lượt, đổi tên
+//! Máy dùng app: đọc `latest.json` của bản phát hành mới nhất ngay khi mở app rồi cứ CHECK_EVERY giây một lần. Có bản mới
+//! hơn thì tải về, kiểm tra chữ ký (ECDSA P-256; khóa bí mật chỉ nằm ở máy làm app, nên không ai tráo được file giả) và
+//! mã SHA-256, rồi thay:
+//!   • vừa mở app: thay luôn, trước khi mở các tài khoản (`opening`);
+//!   • bạn bấm "Cập nhật ngay" (cột trái, hoặc Cài đặt): thay ngay khi lượt nhắn tin đang dở xong;
+//!   • còn lại: TỰ thay (không hỏi) khi máy rảnh: không ai thao tác chuột / bàn phím AUTO_IDLE_SECS giây, không đang mở
+//!     trang cấu hình, không có lượt nhắn tin / AI soạn tin / tin chờ gửi nốt nào đang dở.
+//! Lúc thay: dừng các vòng nhắn tin ở giữa hai lượt, đổi tên
 //! exe đang chạy thành `.old`, chép bản mới vào đúng chỗ cũ, mở bản mới và tắt bản cũ. Bản mới gặp lỗi nghiêm trọng
 //! trong 3 phút đầu -> tự quay lại bản cũ và không cập nhật lên bản đó nữa.
 
@@ -14,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::json;
@@ -37,7 +41,13 @@ const PUBKEY: &str = "RUNTMSAAAADu27WfWjB8xQfqCuoDZYq1mzTs70rxgZpDcQZXkuZYwGZ0ii
 pub const WM_UPDATE_READY: u32 = 0x8000 + 70;
 
 /// Chỉ tự cập nhật khi không ai thao tác chuột / bàn phím trong chừng này giây (không tắt app ngay trước mặt bạn).
-const AUTO_IDLE_SECS: u64 = 300;
+const AUTO_IDLE_SECS: u64 = 60;
+/// Kiểm tra bản mới mỗi chừng này giây.
+const CHECK_EVERY: u64 = 120;
+/// Mở app: chờ kết quả kiểm tra bản mới tối đa chừng này giây rồi mới mở các tài khoản.
+const OPENING_CHECK_SECS: u64 = 8;
+/// Mở app và thấy có bản mới: chờ tải + thay tối đa chừng này giây.
+const OPENING_APPLY_SECS: u64 = 60;
 /// Sau khi dừng các vòng nhắn tin, chờ lượt đang dở xong tối đa chừng này giây; quá thì cho chạy lại, thử lần sau.
 const HOLD_WAIT_SECS: u64 = 120;
 
@@ -58,6 +68,45 @@ pub struct Manifest {
 /// Bản mới đã tải và kiểm tra xong, chờ máy rảnh để thay.
 static READY: Mutex<Option<(Manifest, PathBuf)>> = Mutex::new(None);
 static PROBATION: AtomicBool = AtomicBool::new(false);
+/// bạn bấm "Cập nhật ngay": không chờ máy rảnh
+static NOW: AtomicBool = AtomicBool::new(false);
+/// giao diện chưa thay được lúc này (đang mở trang cấu hình / hộp hỏi)
+static DECLINED: AtomicBool = AtomicBool::new(false);
+/// đang trong giai đoạn "vừa mở app, xem có bản mới không" tới lúc này
+static OPENING: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn set_opening(secs: Option<u64>) {
+    *OPENING.lock().unwrap_or_else(|e| e.into_inner()) = secs.map(|s| Instant::now() + Duration::from_secs(s));
+}
+
+/// Vừa mở app và đang kiểm tra / thay bản mới: khoan mở các tài khoản (khỏi mở rồi lại phải đóng).
+pub fn opening() -> bool {
+    OPENING.lock().unwrap_or_else(|e| e.into_inner()).map(|t| Instant::now() < t).unwrap_or(false)
+}
+
+/// Bản mới đã tải xong, chờ thay (để hiện nút "Cập nhật").
+pub fn ready_version() -> Option<String> {
+    READY.lock().ok().and_then(|r| r.as_ref().map(|(m, _)| m.version.trim().to_string()))
+}
+
+/// Bạn bấm "Cập nhật ngay": kiểm tra bản mới (nếu chưa tải) và thay luôn.
+pub fn update_now() {
+    NOW.store(true, Ordering::SeqCst);
+}
+
+pub fn updating_now() -> bool {
+    NOW.load(Ordering::SeqCst)
+}
+
+/// Nơi lấy bản mới. Bản debug: đặt MLC_CAP_NHAT để thử cập nhật từ máy chủ giả.
+fn source() -> String {
+    if cfg!(debug_assertions) {
+        if let Ok(u) = std::env::var("MLC_CAP_NHAT") {
+            return u;
+        }
+    }
+    format!("https://github.com/{REPO}/releases/latest/download")
+}
 
 fn dir() -> PathBuf {
     data_root().join("update")
@@ -313,7 +362,7 @@ fn check() -> Result<bool, String> {
     if READY.lock().map(|r| r.is_some()).unwrap_or(false) {
         return Ok(true);
     }
-    let url = format!("https://github.com/{REPO}/releases/latest/download/latest.json");
+    let url = format!("{}/latest.json", source());
     let (code, body) = https::request("GET", &url, &[], &[], Duration::from_secs(30))?;
     if code == 404 {
         return Ok(false); // chưa có bản phát hành nào
@@ -328,7 +377,8 @@ fn check() -> Result<bool, String> {
     if !verify(&signed_message(&m.version, &m.sha256), &m.sig) {
         return Err(format!("bản {} có chữ ký không hợp lệ — bỏ qua", m.version));
     }
-    let (code, data) = https::request_bytes("GET", &m.url, &[], &[], Duration::from_secs(300))?;
+    let file_url = if source().contains("github.com") { m.url.clone() } else { format!("{}/MinhlandChat.exe", source()) };
+    let (code, data) = https::request_bytes("GET", &file_url, &[], &[], Duration::from_secs(300))?;
     if code != 200 {
         return Err(format!("tải bản {} lỗi HTTP {code}", m.version));
     }
@@ -339,10 +389,10 @@ fn check() -> Result<bool, String> {
     let path = dir().join(format!("MinhlandChat-{}.exe", m.version.trim()));
     std::fs::write(&path, &data).map_err(|e| format!("lưu bản mới: {e}"))?;
     log(&format!(
-        "Tự cập nhật: đã tải và kiểm tra bản {} ({} KB) — sẽ tự cập nhật khi máy rảnh (không thao tác {} phút, không có tin đang gửi)",
+        "Tự cập nhật: đã tải và kiểm tra bản {} ({} KB) — sẽ thay khi bạn bấm \"Cập nhật\" hoặc khi máy rảnh (không thao tác {} giây, không có tin đang gửi)",
         m.version,
         data.len() / 1024,
-        AUTO_IDLE_SECS / 60
+        AUTO_IDLE_SECS
     ));
     if let Ok(mut r) = READY.lock() {
         *r = Some((m, path));
@@ -350,32 +400,80 @@ fn check() -> Result<bool, String> {
     Ok(true)
 }
 
-/// Luồng kiểm tra bản mới: 2 phút sau khi mở, rồi cứ 6 giờ một lần. Có bản mới thì chờ máy rảnh rồi tự thay.
+/// Luồng kiểm tra bản mới: ngay khi mở app, rồi cứ CHECK_EVERY giây một lần, hoặc ngay khi bạn bấm "Cập nhật ngay".
 pub fn start(hwnd: isize) {
     if REPO.is_empty() || PUBKEY.is_empty() {
         return;
     }
+    // vừa tự cập nhật xong thì khỏi kiểm tra lại ngay
+    let fresh = updated_from().is_some();
+    if !fresh {
+        set_opening(Some(OPENING_CHECK_SECS));
+    }
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(120));
+        if fresh {
+            pause();
+        }
         let mut last_err = String::new();
         loop {
-            match check() {
-                Ok(true) => wait_and_apply(hwnd),
-                Ok(false) => {}
+            let r = check();
+            let asked = updating_now();
+            match r {
+                Ok(true) => {
+                    // còn trong lúc mở app: thay luôn, chưa có tài khoản nào mở
+                    let at_open = opening();
+                    if at_open {
+                        set_opening(Some(OPENING_APPLY_SECS));
+                    } else {
+                        let v = ready_version().unwrap_or_default();
+                        let text = if asked { "Đang cập nhật, app sẽ tự mở lại.".to_string() } else { "Bấm \"Cập nhật\" ở cuối cột trái để lên ngay, hoặc app tự lên khi máy rảnh.".into() };
+                        crate::bot::push_event(hwnd, format!("Có bản mới {v}"), text);
+                    }
+                    wait_and_apply(hwnd, at_open);
+                    set_opening(None);
+                }
+                Ok(false) => {
+                    set_opening(None);
+                    last_err.clear();
+                    if asked {
+                        crate::bot::push_event(hwnd, "Đang dùng bản mới nhất".into(), format!("Minhland Chat {APP_VERSION}"));
+                    }
+                }
                 Err(e) => {
+                    set_opening(None);
+                    if asked {
+                        crate::bot::push_event(hwnd, "Chưa cập nhật được".into(), e.clone());
+                    }
                     if e != last_err {
                         log(&format!("Tự cập nhật: {e}"));
                         last_err = e;
                     }
                 }
             }
-            std::thread::sleep(Duration::from_secs(6 * 3600));
+            if asked {
+                NOW.store(false, Ordering::SeqCst);
+            }
+            pause();
         }
     });
 }
 
-/// Máy đang rảnh để thay bản mới không; Err = lý do phải chờ.
-fn quiet() -> Result<(), String> {
+/// Nghỉ giữa hai lần kiểm tra; bạn bấm "Cập nhật ngay" thì dậy luôn.
+fn pause() {
+    let until = Instant::now() + Duration::from_secs(CHECK_EVERY);
+    while Instant::now() < until && !updating_now() {
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// Đủ điều kiện thay bản mới chưa; Err = lý do phải chờ. `now`: bạn bấm cập nhật ngay / vừa mở app — chỉ chờ lượt đang dở.
+fn quiet(now: bool) -> Result<(), String> {
+    if crate::power::work() != crate::power::Work::Idle {
+        return Err("đang tắt / bật AI".into());
+    }
+    if now {
+        return if crate::bot::step_running() { Err("đang chạy một lượt nhắn tin".into()) } else { Ok(()) };
+    }
     let idle = crate::bot::user_idle_secs();
     if idle < AUTO_IDLE_SECS {
         return Err(format!("máy đang có người dùng (thao tác cách đây {idle} giây)"));
@@ -383,49 +481,67 @@ fn quiet() -> Result<(), String> {
     crate::bot::busy_for_update().map_err(String::from)
 }
 
-/// Chờ lúc máy rảnh, dừng các vòng nhắn tin ở giữa hai lượt rồi nhờ luồng giao diện thay bản mới. Trả về khi đã nhờ
+/// Chờ đủ điều kiện, dừng các vòng nhắn tin ở giữa hai lượt rồi nhờ luồng giao diện thay bản mới. Trả về khi đã nhờ
 /// thay (app sắp tắt) mà sau 10 phút vẫn chạy (thay lỗi) — lần kiểm tra sau thử lại.
-fn wait_and_apply(hwnd: isize) {
+fn wait_and_apply(hwnd: isize, at_open: bool) {
     let mut last_why = String::new();
     loop {
-        match quiet() {
-            Err(why) => {
-                // ghi lý do khi đổi kiểu (không ghi mỗi phút)
-                let kind = why.split(" (").next().unwrap_or("").to_string();
-                if kind != last_why {
-                    log(&format!("Tự cập nhật: chờ — {why}"));
-                    last_why = kind;
-                }
-                std::thread::sleep(Duration::from_secs(60));
-                continue;
+        let now = at_open || updating_now();
+        if now {
+            crate::bot::hold_for_update(true); // không bắt đầu thêm lượt nào, chỉ chờ lượt đang dở
+        }
+        if let Err(why) = quiet(now) {
+            // ghi lý do khi đổi kiểu (không ghi liên tục)
+            let kind = why.split(" (").next().unwrap_or("").to_string();
+            if kind != last_why {
+                log(&format!("Tự cập nhật: chờ — {why}"));
+                last_why = kind;
             }
-            Ok(()) => {}
+            std::thread::sleep(Duration::from_secs(1));
+            continue;
         }
         // dừng các vòng nhắn tin, chờ lượt đang dở (nếu có) xong
         crate::bot::hold_for_update(true);
-        let mut ok = false;
-        for _ in 0..HOLD_WAIT_SECS {
-            if crate::bot::busy_for_update().is_ok() {
-                ok = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_secs(1));
+        let until = Instant::now() + Duration::from_secs(HOLD_WAIT_SECS);
+        while quiet(now).is_err() && Instant::now() < until && (now || crate::bot::user_idle_secs() >= AUTO_IDLE_SECS) {
+            std::thread::sleep(Duration::from_millis(500));
         }
-        if !ok || crate::bot::user_idle_secs() < AUTO_IDLE_SECS {
-            crate::bot::hold_for_update(false);
-            std::thread::sleep(Duration::from_secs(60));
+        if quiet(now).is_err() {
+            if !now {
+                crate::bot::hold_for_update(false);
+            }
+            std::thread::sleep(Duration::from_secs(5));
             continue;
         }
-        unsafe { PostMessageW(hwnd as HWND, WM_UPDATE_READY, 0, 0) };
-        std::thread::sleep(Duration::from_secs(600));
-        // vẫn còn chạy: thay bản mới lỗi (đã ghi log) — cho chạy lại, lần kiểm tra sau thử tiếp
+        DECLINED.store(false, Ordering::SeqCst);
+        unsafe { PostMessageW(hwnd as HWND, WM_UPDATE_READY, now as usize, 0) };
+        let until = Instant::now() + Duration::from_secs(600);
+        while Instant::now() < until && !DECLINED.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(500));
+        }
         crate::bot::hold_for_update(false);
+        if DECLINED.load(Ordering::SeqCst) {
+            // đang mở trang cấu hình / hộp hỏi: lát nữa thử lại
+            for _ in 0..10 {
+                if updating_now() && !now {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            continue;
+        }
+        // vẫn còn chạy: thay bản mới lỗi (đã ghi log) — lần kiểm tra sau thử tiếp
         return;
     }
 }
 
 /// (Luồng giao diện) Thay bản mới đã tải và mở lại app. Lỗi thì ghi log, các vòng nhắn tin chạy tiếp như cũ.
-pub fn apply_ready() {
+/// `in_use`: đang mở trang cấu hình hoặc hộp hỏi — chưa thay, để không mất nội dung đang nhập.
+pub fn apply_ready(in_use: bool) {
+    if in_use {
+        DECLINED.store(true, Ordering::SeqCst);
+        return;
+    }
     let ready = READY.lock().ok().and_then(|r| r.clone());
     let Some((m, path)) = ready else {
         crate::bot::hold_for_update(false);
@@ -453,7 +569,11 @@ fn apply(new_exe: &Path, version: &str) -> Result<(), String> {
         return Err(format!("không chép được bản mới: {e}"));
     }
     let pid = std::process::id().to_string();
-    if let Err(e) = std::process::Command::new(&exe).args(["--after-pid", &pid, "--updated-from", APP_VERSION]).spawn() {
+    let mut args = vec!["--after-pid", &pid, "--updated-from", APP_VERSION];
+    if crate::actions::in_tray() {
+        args.push("--tray"); // đang chạy ẩn dưới khay thì bản mới cũng chạy ẩn
+    }
+    if let Err(e) = std::process::Command::new(&exe).args(&args).spawn() {
         let _ = std::fs::remove_file(&exe);
         let _ = std::fs::rename(&old, &exe);
         return Err(format!("không mở được bản mới: {e}"));

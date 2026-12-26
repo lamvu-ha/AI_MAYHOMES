@@ -655,6 +655,11 @@ pub fn hold_for_update(on: bool) {
     UPDATE_HOLD.store(on, Ordering::SeqCst);
 }
 
+/// Đang chạy dở một lượt nhắn tin?
+pub fn step_running() -> bool {
+    STEPS.load(Ordering::SeqCst) > 0
+}
+
 /// Có đang dở việc gì mà tắt app sẽ mất không; Err = lý do phải chờ.
 pub fn busy_for_update() -> Result<(), &'static str> {
     if STEPS.load(Ordering::SeqCst) > 0 {

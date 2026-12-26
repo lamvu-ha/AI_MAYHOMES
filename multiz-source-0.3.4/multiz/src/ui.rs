@@ -516,7 +516,17 @@ impl App {
         } else {
             format!("{APP_NAME} {APP_VERSION} · {rc_n} tài khoản đang chạy")
         };
-        cv.text(foot1, &f1, self.fonts.small, C_MUTED, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+        if let Some(v) = update::ready_version() {
+            // có bản mới đã tải xong: bấm là thay luôn, không phải chờ máy rảnh
+            let label = if update::updating_now() { "Đang cập nhật…".to_string() } else { format!("↑  Cập nhật lên {v}") };
+            let hov = self.hover == Hit::Btn(Act::Update);
+            let r = rc(bx, foot1.top - self.s(3), bx + bw, foot1.bottom + self.s(1));
+            cv.fill_round(r.left, r.top, r.right - r.left, r.bottom - r.top, self.s(6), if hov { C_ACCENT_H } else { C_ACCENT });
+            cv.text(r, &label, self.fonts.badge, 0xFFFFFF, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+            self.hits.push((r, Hit::Btn(Act::Update)));
+        } else {
+            cv.text(foot1, &f1, self.fonts.small, C_MUTED, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+        }
         let link_hov = self.hover == Hit::Btn(Act::Developer);
         let f2 = format!("Dựa trên MultiZ · {DEVELOPER}");
         cv.text(

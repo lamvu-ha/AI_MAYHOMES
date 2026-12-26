@@ -83,7 +83,6 @@ pub const APP_NAME: &str = "Minhland Chat";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEVELOPER: &str = "Sudo Software";
 pub const DEVELOPER_URL: &str = "https://sudo.vn";
-pub const UPDATE_URL: &str = "https://seodoctor.vn/zaloo.html";
 
 const MAIN_CLASS: &str = "MinhlandChatMain";
 const PANE_CLASS: &str = "MinhlandChatPane";
@@ -122,6 +121,8 @@ enum Act {
     /// Database dự án (tài liệu cho AI)
     Projects,
     Developer,
+    /// thay bản mới ngay
+    Update,
     Toggle,
 }
 
@@ -1021,7 +1022,7 @@ impl App {
         bot::set_oa_targets(oa_targets);
 
         // tự mở lần lượt các tài khoản khi khởi động
-        if !self.queue.is_empty() && self.last_auto.elapsed().as_millis() > 1500 {
+        if !self.queue.is_empty() && !update::opening() && self.last_auto.elapsed().as_millis() > 1500 {
             if let Some(id) = self.queue.pop_front() {
                 if self.cfg.index_of(&id).is_some() {
                     self.start(&id);
@@ -1375,7 +1376,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             0
         }
         update::WM_UPDATE_READY => {
-            update::apply_ready();
+            update::apply_ready(page::is_open() || IsWindowEnabled(hwnd) == 0);
             0
         }
         bot::WM_BOT_EVENT => {
@@ -1740,7 +1741,7 @@ fn main() {
         bot::start_page_watcher(hwnd as isize);
         stall::start(hwnd as isize);
         wa::start_viewport_keeper();
-        if !trial {
+        if !trial || std::env::var_os("MLC_CAP_NHAT").is_some() {
             update::start(hwnd as isize);
         }
         if let Some(from) = update::updated_from() {

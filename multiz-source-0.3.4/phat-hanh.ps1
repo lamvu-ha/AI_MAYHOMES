@@ -1,5 +1,5 @@
-# Phat hanh ban moi Minhland Chat len GitHub Releases. Cac may khac tu thay ban moi (toi da ~6 gio, hoac khi mo lai app)
-# va hoi nguoi dung co cap nhat khong.
+# Phat hanh ban moi Minhland Chat len GitHub Releases. Cac may khac tu thay ban moi (trong ~2 phut khi may ranh, bam "Cap nhat", hoac ngay khi mo lai app)
+# (khong hoi lai).
 #
 # Chay trong PowerShell:
 #   .\phat-hanh.ps1 -Notes "Sua loi WhatsApp mat khung chat"

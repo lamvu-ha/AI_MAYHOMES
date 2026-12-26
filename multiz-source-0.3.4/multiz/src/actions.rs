@@ -6,6 +6,11 @@ pub(crate) fn hwnd_main() -> HWND {
     with_app(|a| a.hwnd).unwrap_or(null_mut())
 }
 
+/// App đang chạy ẩn dưới khay hệ thống?
+pub(crate) fn in_tray() -> bool {
+    with_app(|a| a.hidden_to_tray).unwrap_or(false)
+}
+
 pub(crate) fn msgbox(text: &str, flags: u32) -> i32 {
     let t = w(text);
     let c = w(APP_NAME);
@@ -543,7 +548,7 @@ pub(crate) fn settings_menu(x: i32, y: i32) {
         (9, "Mở thư mục dữ liệu", false, true),
         (17, "Báo khách phản hồi chiến dịch…", false, true),
         (0, "", false, true),
-        (16, "Kiểm tra phiên bản mới…", false, true),
+        (16, "Kiểm tra và cập nhật bản mới ngay", false, true),
         (12, "Trang chủ Sudo Software", false, true),
         (13, "Giấy phép", false, true),
         (14, "Giới thiệu Minhland Chat", false, true),
@@ -590,7 +595,10 @@ pub(crate) fn settings_menu(x: i32, y: i32) {
             .unwrap_or_default();
             crate::report_dialog::open(hwnd_main(), accs);
         }
-        16 => open_path(UPDATE_URL),
+        16 => {
+            update::update_now();
+            with_app(|a| a.invalidate());
+        }
         12 => open_path(DEVELOPER_URL),
         13 => {
             msgbox(LICENSE_TEXT, MB_OK | MB_ICONINFORMATION);
@@ -805,6 +813,10 @@ pub(crate) fn do_hit(hit: Hit, screen_pt: POINT) {
                 Act::Settings => settings_menu(screen_pt.x, screen_pt.y),
                 Act::Download => open_path("https://www.google.com/chrome/"),
                 Act::PickExe => pick_exe(),
+                Act::Update => {
+                    update::update_now();
+                    with_app(|a| a.invalidate());
+                }
                 Act::Developer => open_path(DEVELOPER_URL),
                 Act::Toggle => {
                     with_app(|a| a.toggle_sidebar());
