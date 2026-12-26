@@ -107,11 +107,11 @@ pub enum Acc {
 impl Acc {
     pub fn label(self) -> &'static str {
         match self {
-            Acc::Auto => "Bật · tự động trả lời",
-            Acc::Suggest => "Bật · chỉ gợi ý",
-            Acc::SendOnly => "Bật · chỉ gửi tin đã đặt lịch",
+            Acc::Auto => "Tự động trả lời",
+            Acc::Suggest => "Chỉ gợi ý",
+            Acc::SendOnly => "Chỉ gửi tin đã đặt",
             Acc::Off => "Tắt",
-            Acc::Held => "Dừng: vừa đăng nhập lại",
+            Acc::Held => "Dừng · mới vào lại",
         }
     }
 

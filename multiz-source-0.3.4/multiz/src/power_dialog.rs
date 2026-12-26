@@ -1,14 +1,18 @@
 //! Trang "Bật / tắt AI" dùng chung: trên cùng là công tắc tắt hẳn AI (trả lại card màn hình), dưới là danh sách tài khoản
-//! có ô tích — tích rồi bấm "Bật AI" / "Tắt AI" một lượt. Phần xử lý ở power.rs.
+//! có ô tích — tích rồi bấm "Bật AI" / "Tắt AI" một lượt. Mỗi dòng ghi loại (Zalo / WhatsApp / Zalo OA) và còn đăng nhập
+//! hay đã bị văng (login.rs); bấm đúp thì mở tài khoản đó để quét lại mã QR. Phần xử lý ở power.rs.
 
 use super::*;
+use crate::login::{self, Login};
 use crate::power::{self, Acc, Work};
 
-const CW: i32 = 720;
+const CW: i32 = 880;
 const CH: i32 = 640;
-const RX: i32 = 480; // cột phải
+const RX: i32 = 640; // cột phải
 const RW: i32 = 216;
-const LIST_W: i32 = 432;
+const LIST_W: i32 = 600;
+/// (tên cột, bề rộng)
+const COLS: [(&str, i32); 4] = [("Tài khoản", 192), ("Loại", 78), ("Đăng nhập", 146), ("AI", 160)];
 const CARD: (i32, i32) = (56, 84); // y, cao
 
 const ID_POWER: i32 = 1;
@@ -30,8 +34,12 @@ struct Pw {
     list: HWND,
     ids: Vec<String>,
     names: Vec<String>,
-    /// trạng thái đang hiện ở từng dòng
-    shown: Vec<&'static str>,
+    kinds: Vec<String>,
+    /// (đăng nhập, AI) đang hiện ở từng dòng
+    shown: Vec<(Login, String, Acc)>,
+    /// dòng cảnh báo tài khoản đã đăng xuất
+    warn: HWND,
+    warned: (usize, usize),
     ticked: Vec<String>,
     hint: HWND,
     all_off: bool,
@@ -247,6 +255,48 @@ fn status(gpu: Option<u64>, on: usize) -> (String, String, u32, &'static str) {
     (format!("AI đang bật ở {on} tài khoản"), mem, if on > 0 { 0x1D9E75 } else { 0x9CA3AF }, "Tắt hẳn AI")
 }
 
+fn warning((out, on): (usize, usize)) -> String {
+    match (out, on) {
+        (0, _) => String::new(),
+        (n, 0) => format!("{n} tài khoản đã đăng xuất. Bấm đúp vào tên để mở và quét lại mã QR."),
+        (n, k) => format!("{n} tài khoản đã đăng xuất, {k} trong đó đang bật AI nên không ai trả lời khách. Bấm đúp vào tên để mở và quét lại mã QR."),
+    }
+}
+
+unsafe fn set_cell(list: HWND, row: usize, col: i32, text: &str) {
+    let mut t = w(text);
+    let mut sub: LVITEMW = std::mem::zeroed();
+    sub.iSubItem = col;
+    sub.pszText = t.as_mut_ptr();
+    SendMessageW(list, LVM_SETITEMTEXTW, row, &sub as *const _ as LPARAM);
+}
+
+fn kind_label(kind: &str) -> &'static str {
+    match kind {
+        "wa" => "WhatsApp",
+        "oa" => "Zalo OA",
+        _ => "Zalo",
+    }
+}
+
+/// Màu chữ của một ô (cột 0 = tên).
+fn cell_color(col: i32, kind: &str, li: Login, ai: Acc) -> u32 {
+    match (col, li) {
+        (0, Login::Out) => 0xDC2626,
+        (1, _) => match kind {
+            "wa" => 0x15803D,
+            "oa" => 0x7C3AED,
+            _ => 0x0068FF,
+        },
+        (2, Login::Out) => 0xDC2626,
+        (2, Login::In) => 0x15803D,
+        (2, _) => 0x6B7280,
+        (3, _) if ai == Acc::Held => 0xB45309,
+        (3, _) if !ai.on() => 0x6B7280,
+        _ => 0x1F2937,
+    }
+}
+
 /// Cập nhật mọi thứ đang hiện theo trạng thái thật; chỉ vẽ lại phần thay đổi.
 unsafe fn refresh(hwnd: HWND) {
     let cfg = AiConfig::load();
@@ -260,14 +310,19 @@ unsafe fn refresh(hwnd: HWND) {
         }
         let states: Vec<Acc> = p.ids.iter().map(|id| power::state_of(&cfg, id)).collect();
         for (i, st) in states.iter().enumerate() {
-            if p.shown[i] != st.label() {
-                p.shown[i] = st.label();
-                let mut t = w(st.label());
-                let mut sub: LVITEMW = std::mem::zeroed();
-                sub.iSubItem = 1;
-                sub.pszText = t.as_mut_ptr();
-                SendMessageW(p.list, LVM_SETITEMTEXTW, i, &sub as *const _ as LPARAM);
+            let (li, text) = login::describe(&p.ids[i]);
+            let new = (li, text, *st);
+            if p.shown[i] != new {
+                p.shown[i] = new;
+                set_cell(p.list, i, 2, &p.shown[i].1);
+                set_cell(p.list, i, 3, st.label());
             }
+        }
+        let out: Vec<&Acc> = p.shown.iter().filter(|x| x.0 == Login::Out).map(|x| &x.2).collect();
+        let warned = (out.len(), out.iter().filter(|s| s.on()).count());
+        if p.warned != warned {
+            p.warned = warned;
+            set_text(p.warn, &warning(warned));
         }
         if p.all_off != power::all_off() {
             p.all_off = !p.all_off;
@@ -296,6 +351,11 @@ unsafe fn refresh(hwnd: HWND) {
     if let Some(t) = save {
         power::set_ticked(t);
     }
+}
+
+unsafe fn flip(list: HWND, row: usize) {
+    let st = SendMessageW(list, LVM_GETITEMSTATE, row, LVIS_STATEIMAGEMASK_ as LPARAM) as u32;
+    set_check(list, row, st & LVIS_STATEIMAGEMASK_ != STATE_CHECKED);
 }
 
 unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -332,7 +392,8 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             let ctl = lp as HWND;
             let gray = PW.with(|p| p.try_borrow().ok().and_then(|p| p.as_ref().map(|p| p.notes.contains(&ctl))).unwrap_or(false));
             SetBkColor(wp as HDC, cref(0xFFFFFF));
-            SetTextColor(wp as HDC, cref(if gray { 0x6B7280 } else { 0x1F2937 }));
+            let red = PW.with(|p| p.try_borrow().ok().and_then(|p| p.as_ref().map(|p| p.warn == ctl)).unwrap_or(false));
+            SetTextColor(wp as HDC, cref(if red { 0xDC2626 } else if gray { 0x6B7280 } else { 0x1F2937 }));
             GetStockObject(WHITE_BRUSH) as LRESULT
         }
         WM_TIMER => {
@@ -354,6 +415,38 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             // bấm vào tên / trạng thái cũng tích được, không phải ngắm đúng ô vuông (ô vuông thì danh sách tự xử lý)
             let h = &*(lp as *const NMHDR);
             let list = PW.with(|p| p.try_borrow().ok().and_then(|p| p.as_ref().map(|p| p.list)));
+            if h.code == NM_CUSTOMDRAW && Some(h.hwndFrom) == list {
+                let d = &mut *(lp as *mut NMLVCUSTOMDRAW);
+                return match d.nmcd.dwDrawStage {
+                    CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW as LRESULT,
+                    CDDS_ITEMPREPAINT => CDRF_NOTIFYSUBITEMDRAW as LRESULT,
+                    x if x == CDDS_ITEMPREPAINT | CDDS_SUBITEM => {
+                        let (row, col) = (d.nmcd.dwItemSpec, d.iSubItem);
+                        PW.with(|p| {
+                            if let Some(p) = p.try_borrow().ok().as_ref().and_then(|p| p.as_ref()) {
+                                if let (Some(k), Some((li, _, ai))) = (p.kinds.get(row), p.shown.get(row)) {
+                                    d.clrText = cref(cell_color(col, k, *li, *ai));
+                                }
+                            }
+                        });
+                        CDRF_DODEFAULT as LRESULT
+                    }
+                    _ => CDRF_DODEFAULT as LRESULT,
+                };
+            }
+            if h.code == NM_DBLCLK && Some(h.hwndFrom) == list {
+                // mở tài khoản đó (để quét lại mã QR). Lần bấm đầu của bấm đúp đã đổi dấu tích: trả lại như cũ
+                let a = &*(lp as *const NMITEMACTIVATE);
+                let mut hit: LVHITTESTINFO = std::mem::zeroed();
+                hit.pt = a.ptAction;
+                SendMessageW(h.hwndFrom, LVM_SUBITEMHITTEST, 0, &mut hit as *mut _ as LPARAM);
+                if hit.iItem >= 0 && (hit.flags & LVHT_ONITEMSTATEICON == 0 || hit.iSubItem > 0) {
+                    let row = hit.iItem as usize;
+                    flip(h.hwndFrom, row);
+                    crate::page::leave_then(crate::Hit::Account(row));
+                }
+                return 0;
+            }
             if h.code == NM_CLICK && Some(h.hwndFrom) == list {
                 let a = &*(lp as *const NMITEMACTIVATE);
                 let mut hit: LVHITTESTINFO = std::mem::zeroed();
@@ -361,8 +454,7 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 SendMessageW(h.hwndFrom, LVM_SUBITEMHITTEST, 0, &mut hit as *mut _ as LPARAM);
                 if hit.iItem >= 0 && (hit.flags & LVHT_ONITEMSTATEICON == 0 || hit.iSubItem > 0) {
                     let row = hit.iItem as usize;
-                    let st = SendMessageW(h.hwndFrom, LVM_GETITEMSTATE, row, LVIS_STATEIMAGEMASK_ as LPARAM) as u32;
-                    set_check(h.hwndFrom, row, st & LVIS_STATEIMAGEMASK_ != STATE_CHECKED);
+                    flip(h.hwndFrom, row);
                 }
             }
             0
@@ -431,31 +523,45 @@ pub fn open(owner: HWND) {
 
         let power = b.button("Tắt hẳn AI", CW - LX - 160, CARD.0 + 24, 144, ID_POWER);
         let hint = b.label(HINT, LX, 154, LIST_W);
-        let list = b.checklist(LX, 184, LIST_W, 376);
-        let mut col: LVCOLUMNW = std::mem::zeroed();
-        col.mask = LVCF_WIDTH;
-        col.cx = s(sc, 200);
-        SendMessageW(list, LVM_SETCOLUMNWIDTH, 0, s(sc, 206) as LPARAM);
-        SendMessageW(list, LVM_INSERTCOLUMNW, 1, &col as *const _ as LPARAM);
+        let icc = INITCOMMONCONTROLSEX { dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES };
+        InitCommonControlsEx(&icc);
+        let st = WS_TABSTOP | WS_BORDER | WS_VSCROLL | LVS_REPORT | LVS_NOSORTHEADER | LVS_SINGLESEL;
+        let list = b.mk("SysListView32", "", st, 0, LX, 184, LIST_W, 376, 0);
+        SendMessageW(list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as LPARAM);
+        for (i, (name, wd)) in COLS.iter().enumerate() {
+            let mut t = w(name);
+            let mut col: LVCOLUMNW = std::mem::zeroed();
+            col.mask = LVCF_WIDTH | LVCF_TEXT;
+            col.cx = s(sc, *wd);
+            col.pszText = t.as_mut_ptr();
+            SendMessageW(list, LVM_INSERTCOLUMNW, i, &col as *const _ as LPARAM);
+        }
         let accounts = crate::config::Config::load().accounts;
         let names: Vec<String> = accounts.iter().map(|a| a.name.clone()).collect();
+        let kinds: Vec<String> = accounts.iter().map(|a| a.kind.clone()).collect();
         let mut ids = vec![];
         fill_checks(list, accounts.into_iter().map(|a| (a.id, a.name)).collect(), &mut ids, &power::ticked());
+        for (i, k) in kinds.iter().enumerate() {
+            set_cell(list, i, 1, kind_label(k));
+        }
 
         let count = b.label("Đã tích 0 tài khoản", RX, 184, RW);
         b.button("Bật AI", RX, 216, 104, ID_ON);
         b.button("Tắt AI", RX + 112, 216, 104, ID_OFF);
         b.button("Chọn tất cả", RX, 256, 104, ID_ALL);
         b.button("Bỏ chọn", RX + 112, 256, 104, ID_NONE);
-        let result = b.label("", RX, 304, RW);
-        SetWindowPos(result, null_mut(), 0, 0, s(sc, RW), s(sc, 110), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-        b.note("Dấu tích được nhớ cho lần sau.\n\nTắt AI ở tài khoản nào thì chiến dịch và chăm khách ở đó cũng dừng.", RX, 440, RW, 116);
+        let result = b.label("", RX, 296, RW);
+        let warn = b.label("", RX, 382, RW);
+        for (h, ht) in [(result, 82), (warn, 94)] {
+            SetWindowPos(h, null_mut(), 0, 0, s(sc, RW), s(sc, ht), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        b.note("Tắt AI ở tài khoản nào thì chiến dịch và chăm khách ở đó cũng dừng. Dấu tích được nhớ cho lần sau.", RX, 484, RW, 80);
         b.button("Đóng", CW - LX - 110, CH - 48, 110, ID_CLOSE);
         let Builder { ctls, notes, .. } = b;
         for (h, _) in &ctls {
             ShowWindow(*h, SW_SHOW);
         }
-        let shown = vec![""; ids.len()];
+        let shown = vec![(Login::Loading, String::new(), Acc::Off); ids.len()];
         PW.with(|p| {
             *p.borrow_mut() = Some(Pw {
                 sc,
@@ -467,7 +573,10 @@ pub fn open(owner: HWND) {
                 list,
                 ids,
                 names,
+                kinds,
                 shown,
+                warn,
+                warned: (0, 0),
                 ticked: vec![],
                 hint,
                 all_off: false,

@@ -42,6 +42,7 @@ mod report_dialog;
 mod followup;
 mod handoff;
 mod hold;
+mod login;
 mod session;
 mod tooltip;
 mod tray;
@@ -999,6 +1000,16 @@ impl App {
             })
             .collect();
         bot::set_targets(bot_targets);
+        login::set_targets(
+            self.sessions
+                .iter()
+                .filter(|(_, s)| s.debug_port != 0)
+                .filter_map(|(id, s)| {
+                    let a = self.account(id)?;
+                    Some(login::Target { id: id.clone(), name: a.name.clone(), kind: a.kind.clone(), port: s.debug_port })
+                })
+                .collect(),
+        );
         // khung nhìn của trang WhatsApp: kích thước thật cho tài khoản đang hiện, khung ảo lớn cho tài khoản ẩn
         let wa_accounts: Vec<(String, u16)> = self
             .sessions
@@ -1740,6 +1751,7 @@ fn main() {
         bot::start_oa(hwnd as isize);
         bot::start_page_watcher(hwnd as isize);
         stall::start(hwnd as isize);
+        login::start(hwnd as isize);
         wa::start_viewport_keeper();
         if !trial || std::env::var_os("MLC_CAP_NHAT").is_some() {
             update::start(hwnd as isize);

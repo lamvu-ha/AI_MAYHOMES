@@ -101,6 +101,9 @@ impl App {
 
     pub(crate) fn status_of(&self, id: &str) -> (String, u32, u32) {
         // (chữ trạng thái, màu chấm, màu chữ)
+        if login::state(id) == login::Login::Out {
+            return ("Đã đăng xuất".into(), C_RED, C_RED);
+        }
         if self.has_new.contains(id) {
             return ("Có tin nhắn mới".into(), C_GREEN, C_RED);
         }

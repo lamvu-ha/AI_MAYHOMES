@@ -1068,6 +1068,11 @@ pub fn at_login(acc: &str) -> bool {
     LAST.lock().ok().and_then(|g| g.as_ref().and_then(|m| m.get(acc).map(|s| s == "qr"))).unwrap_or(false)
 }
 
+/// Trang đang ở màn hình mã QR / đăng nhập?
+pub fn shows_qr(cdp: &mut Cdp) -> Result<bool, String> {
+    Ok(cdp.eval_json(STATE_JS)?["qr"] == json!(true))
+}
+
 /// Trang WhatsApp đã đăng nhập và sẵn sàng cho trợ lý AI chưa (ghi nhật ký khi đổi trạng thái).
 pub fn login(cdp: &mut Cdp, t: &Target) -> Result<Login, String> {
     let v = cdp.eval_json(STATE_JS)?;

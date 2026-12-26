@@ -341,6 +341,11 @@ pub fn start_page_watcher(hwnd: isize) {
 fn watch_list(hwnd: isize, t: &Target, cdp: &mut Cdp, list: &mut crate::watcher::ListState) -> Result<(), String> {
     let scan: Scan = serde_json::from_value(cdp.eval_json(wjs(cdp.wa, SCAN_JS, crate::wa::SCAN_JS))?).map_err(|e| e.to_string())?;
     publish_open(hwnd, &t.id, scan.open.as_ref().map(|o| o.name.as_str()));
+    if scan.ready {
+        crate::login::page_seen(&t.id, true);
+    } else if cdp.wa && crate::wa::shows_qr(cdp)? {
+        crate::login::page_seen(&t.id, false);
+    }
     if !scan.ready {
         return Ok(());
     }
@@ -701,6 +706,11 @@ pub(crate) fn push_event(hwnd: isize, title: String, body: String) {
     if let Ok(mut s) = shared().lock() {
         s.events.push(Event { title, body });
     }
+    unsafe { PostMessageW(hwnd as HWND, WM_BOT_EVENT, 0, 0) };
+}
+
+/// Nhờ giao diện vẽ lại (không kèm thông báo).
+pub(crate) fn repaint(hwnd: isize) {
     unsafe { PostMessageW(hwnd as HWND, WM_BOT_EVENT, 0, 0) };
 }
 
